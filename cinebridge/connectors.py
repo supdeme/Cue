@@ -246,7 +246,7 @@ class GatewaySource:
                 "POST",
                 self.config["url"].rstrip("/") + path,
                 json=body,
-                headers={"Authorization": "Bearer " + self.config.get("token", "")},
+                headers={"Authorization": "Bearer " + self.config["token"]} if self.config.get("token") else {},
             ) as response:
                 messages = {
                     401: "网关授权已失效，请更新访问令牌",

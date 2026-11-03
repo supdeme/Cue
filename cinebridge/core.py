@@ -125,6 +125,15 @@ class Store:
                 db.execute("ALTER TABLE watchlist ADD COLUMN cover TEXT NOT NULL DEFAULT ''")
         os.chmod(self.path, 0o600)
 
+    def seed_public_gateway(self, url):
+        """Connect the public search gateway once on first start; deleting it is respected."""
+        marker = self.directory / "public-gateway.seeded"
+        if not url or marker.exists():
+            return
+        if not any(c["kind"] == "gateway" for c in self.connections()):
+            self.save_connection({"name": "云端检索", "kind": "gateway", "config": {"url": url, "token": ""}, "enabled": True})
+        marker.write_text(url + "\n")
+
     @contextlib.contextmanager
     def db(self):
         db = sqlite3.connect(self.path, timeout=15)

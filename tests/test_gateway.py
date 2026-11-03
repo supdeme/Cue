@@ -100,3 +100,16 @@ def test_gateway_web_api_and_edit_preserve_only_client_secret(tmp_path):
     assert saved == {"url": "https://gateway.example", "token": "owner-client-secret"}
     body["config"]["root"] = "/private"
     assert c.post("/api/connections", json=body).status_code == 400
+
+
+def test_public_gateway_seeded_once(tmp_path):
+    from cinebridge.core import Store
+
+    store = Store(tmp_path)
+    store.seed_public_gateway("https://gateway.example")
+    store.seed_public_gateway("https://gateway.example")
+    gateways = [c for c in store.connections() if c["kind"] == "gateway"]
+    assert len(gateways) == 1 and gateways[0]["config"]["url"] == "https://gateway.example"
+    store.delete_connection(gateways[0]["id"])
+    store.seed_public_gateway("https://gateway.example")
+    assert not [c for c in store.connections() if c["kind"] == "gateway"]

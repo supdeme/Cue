@@ -63,8 +63,13 @@ class Subscription(Model):
     enabled: bool = True
 
 
+PUBLIC_GATEWAY = "https://mujian-api.nyork.cn"
+
+
 def create_app(directory=None, worker=True):
     store = Store(directory or os.environ.get("CINEBRIDGE_DATA", Path.home() / ".local/share/cinebridge"))
+    if worker:
+        store.seed_public_gateway(os.environ.get("CINEBRIDGE_PUBLIC_GATEWAY", PUBLIC_GATEWAY))
     engine = Engine(store)
 
     @asynccontextmanager

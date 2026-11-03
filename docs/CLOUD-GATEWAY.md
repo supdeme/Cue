@@ -1,5 +1,7 @@
 # 云端检索网关接入
 
+> 0.3.1 起公开：首次启动自动添加「云端检索」连接（`https://mujian-api.nyork.cn`），不需要令牌；按来源 IP 每分钟 30 次限频。环境变量 `CINEBRIDGE_PUBLIC_GATEWAY` 可改成自己的网关，设为空则不自动添加。下文的独立授权方式仍兼容。
+
 目标：共享检索不依赖开发者家中的电脑和网络；开源客户端不持有私有来源的地址、目录或凭据。
 
 ## 分工
@@ -21,7 +23,7 @@ cinebridge connections add --kind gateway --name '云端检索' \
 ## 通用协议
 - `POST /v1/search`：`{"query":"影片名"}` → `{"items":[{"title":"影片名","name":"资源名","year":2024,"resolution":1080,"ref":"opaque"}]}`。
 - `POST /v1/resolve`：`{"ref":"opaque"}` → `{"magnet":"magnet:?xt=urn:btih:..."}`。
-- 鉴权：`Authorization: Bearer <独立客户端令牌>`。
+- 鉴权：可选。不带令牌按公开用户处理；带有效令牌按该用户处理。
 - 401：更新授权；410：标识过期，重新搜索；422：缩小关键词；429：稍后重试。
 - 客户端仅接受规定的资源字段，不透传 `path`、`raw_url` 等额外信息。
 

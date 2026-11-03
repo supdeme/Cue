@@ -34,6 +34,8 @@ Watching Everything 把你自己的豆瓣公开片单、资源目录、CloudDriv
 
 命令行与包名仍为 `cinebridge`：Python 包、CLI 命令、Docker 镜像与 compose 服务名、`CINEBRIDGE_*` 环境变量均未改名，已有部署无需调整。
 
+**v0.3.1** 云端检索公开：装好即可搜索，不再需要导入授权。
+
 **v0.3.0** 全新界面：苹果官网式简洁设计、思源黑体、流畅不闪烁的动效；搜索按影片分组、可取消；片单默认只看还没找到资源的；片库自动整理文件名；下载页按「需要处理 / 进行中 / 已完成」分组；豆瓣片单海报接口；手机端适配。
 
 ## 可以做什么
@@ -78,7 +80,7 @@ docker compose up -d --build --wait
 
 ### 首次配置
 
-1. **检索**：首次打开进入三步引导，导入独立授权 JSON 文件。也可手动连接自己的 AList 兼容服务（需要搜索索引）、JSON 目录或直接导入磁力。保存后点击“测试连接”。
+1. **检索**：装好即用。首次启动自动连接公开的云端检索（https://mujian-api.nyork.cn），无需授权。也可手动连接自己的 AList 兼容服务（需要搜索索引）、JSON 目录或直接导入磁力。不想用默认检索时，在设置里删掉这条连接，或启动前设置 `CINEBRIDGE_PUBLIC_GATEWAY=` 为空。
 2. **CD2 / 115**：在自己的 CD2 中登录 115，创建入库根目录，并生成具有目录读取、创建文件夹、离线下载及任务查询权限的 API 令牌。在 Watching Everything 填写 CD2 地址、令牌和完整云盘路径。
 3. **搜片**：搜索片名，查看候选资源。仅有一个下载连接时会自动选择，点「存入 115」即可；也可以按画质筛选、只复制或导出磁力。
 4. **豆瓣订阅**：填写豆瓣用户 ID，选择公开片单。默认首次只建基线，不下载全部历史。自动下载需要单独勾选并选择下载连接。
@@ -198,7 +200,7 @@ Apache-2.0。公开核心允许修改与分发；不包含任何私人后端、�
 ```bash
 docker compose exec -T cinebridge python -c "import sqlite3; s=sqlite3.connect('/data/cinebridge.db'); d=sqlite3.connect('/data/upgrade-backup.db'); s.backup(d); d.close()"
 git fetch origin --tags
-git checkout v0.3.0
+git checkout v0.3.1
 docker compose up -d --build --wait
 ```
 
