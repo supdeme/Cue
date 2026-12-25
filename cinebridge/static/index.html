@@ -3,55 +3,129 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <meta name="theme-color" content="#ffffff" />
-    <title>Watching Everything</title>
-    <meta name="application-name" content="Watching Everything" />
+    <meta name="theme-color" content="#16100b" />
+    <title>Cue · 想看电影？Cue 一下就好</title>
+    <meta name="application-name" content="Cue" />
     <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/static/style.css" />
   </head>
   <body>
+    <canvas id="ambient-canvas" class="ambient-canvas" aria-hidden="true"></canvas>
+    <div class="ambient-vignette" aria-hidden="true"></div>
+
     <header class="topbar">
       <div class="topbar-inner">
-        <a href="#search" class="brand" aria-label="Watching Everything 找片"
-          ><svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
-            <rect width="64" height="64" rx="20" />
-            <path class="brand-line" d="M18 18v28M46 18v28" />
-            <path class="brand-play" d="m28 22 14 10-14 10z" /></svg
-          ><span>Watching Everything</span></a
-        >
-        <nav id="nav" aria-label="主导航">
-          <a href="#search" data-page="search">找片</a
-          ><a href="#subscriptions" data-page="subscriptions">豆瓣片单</a
-          ><a href="#tasks" data-page="tasks">下载<span class="nav-count" id="nav-count" hidden></span></a
-          ><a href="#library" data-page="library">片库</a>
-        </nav>
-        <a href="#connections" class="settings-button" aria-label="设置">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M4 7h16M4 17h16M8 4v6M16 14v6" />
+        <a href="#home" class="brand" id="brand-link" aria-label="Cue 首页">
+          <svg class="brand-mark" viewBox="0 0 36 36" aria-hidden="true">
+            <path class="brand-arc" d="M15.5 8.5a9.5 9.5 0 1 0 0 19" />
+            <path class="brand-play" d="m19.5 11.5 10 6.5-10 6.5z" />
           </svg>
+          <span class="brand-name">Cue</span>
         </a>
-      </div>
-    </header>
-    <main id="content"></main>
-    <footer>
-      <div class="footer-inner">
-        <span class="footer-name">Watching Everything</span>
-        <div class="footer-links">
-          <a href="#setup">开始使用</a>
+
+        <div class="topbar-actions">
+          <button type="button" class="top-status" id="mode-pill" hidden>
+            <span class="status-dot" id="mode-dot" aria-hidden="true"></span>
+            <span id="mode-label">纯复制磁力</span>
+          </button>
+          <button type="button" class="top-status" id="tasks-pill" data-action="open-sheet" data-tab="tasks" hidden>
+            <span class="status-dot blue" aria-hidden="true"></span>
+            <span id="tasks-pill-label" class="num">入库中 0</span>
+          </button>
+          <button type="button" class="top-link" id="sync-douban-top" data-action="top-douban">
+            绑定豆瓣
+          </button>
+          <button type="button" class="top-link" id="open-settings">
+            设置
+          </button>
         </div>
       </div>
-    </footer>
-    <dialog id="dialog" aria-labelledby="dialog-title"><div id="dialog-content"></div></dialog>
+    </header>
+
+    <main id="content" class="stage-shell"></main>
+
+    <nav class="dock-wrap" id="dock-wrap" aria-label="搜片与片单控制栏">
+      <div class="liquid-dock">
+        <form class="dock-search" id="search-form" role="search">
+          <svg class="dock-search-icon" viewBox="0 0 20 20" aria-hidden="true">
+            <circle cx="8.6" cy="8.6" r="5.5" />
+            <path d="m13 13 4 4" />
+          </svg>
+          <input
+            id="search-input"
+            class="dock-search-input"
+            type="search"
+            placeholder="输入电影或剧集名字，回车 Cue 一下..."
+            autocomplete="off"
+            aria-label="搜索电影或剧集"
+          />
+          <button type="button" class="dock-clear" id="search-clear" aria-label="清空输入" hidden>×</button>
+        </form>
+
+        <div class="dock-sep dock-sep-main" aria-hidden="true"></div>
+
+        <div class="dock-controls">
+          <div class="dock-decks" role="tablist" aria-label="片单切换">
+            <button
+              type="button"
+              role="tab"
+              id="tab-featured"
+              class="dock-link active"
+              aria-selected="true"
+              data-action="switch-deck"
+              data-deck="featured"
+            >
+              精选
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-mine"
+              class="dock-link"
+              aria-selected="false"
+              data-action="switch-deck"
+              data-deck="mine"
+            >
+              <span>我的片单</span>
+              <span class="dock-count num" id="mine-count" hidden>0</span>
+            </button>
+          </div>
+
+          <div class="dock-sep dock-sep-sub" aria-hidden="true"></div>
+
+          <div class="dock-actions">
+            <button
+              type="button"
+              class="dock-link"
+              id="open-sheet-btn"
+              data-action="open-sheet"
+              data-tab="watchlist"
+              title="查看想看列表"
+            >
+              <span id="open-sheet-label">列表</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </nav>
+
+    <section class="glass-drawer-backdrop" id="drawer-backdrop" hidden>
+      <div class="glass-drawer" id="glass-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+        <div id="drawer-content"></div>
+      </div>
+    </section>
+
+    <dialog id="dialog" aria-labelledby="dialog-title">
+      <div id="dialog-content"></div>
+    </dialog>
+
     <div id="toast" role="status" hidden>
-      <span id="toast-text"></span
-      ><button id="toast-action" class="toast-button" type="button" hidden></button
-      ><button id="toast-close" class="toast-button" type="button" hidden>关闭</button>
+      <span id="toast-text"></span>
+      <button id="toast-action" class="toast-button" type="button" hidden></button>
+      <button id="toast-close" class="toast-button" type="button" hidden>关闭</button>
     </div>
+
     <div id="announcer" class="sr-only" aria-live="polite"></div>
-    <a id="download-dock" href="#tasks" hidden>
-      <span class="dock-dot" aria-hidden="true"></span><span id="dock-label">查看下载</span
-      ><span aria-hidden="true">›</span>
-    </a>
     <script src="/static/app.js" defer></script>
   </body>
 </html>

@@ -19,7 +19,7 @@ cinebridge = "cinebridge.cli:main"
 include = ["cinebridge*"]
 
 [tool.setuptools.package-data]
-cinebridge = ["static/*", "*.proto"]
+cinebridge = ["static/*", "static/posters/*", "*.proto"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

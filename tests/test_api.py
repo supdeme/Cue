@@ -65,9 +65,13 @@ def test_subscription_does_not_allow_client_to_set_baseline(tmp_path):
 def test_browser_page_contains_real_application_shell(tmp_path):
     c, _ = app(tmp_path)
     html = c.get("/").text
-    assert "Watching Everything" in html
+    assert "<title>Cue" in html
+    assert "想看电影？Cue 一下就好" in html
     assert "/static/app.js" in html
     assert c.get("/static/app.js").status_code == 200
+    poster = c.get("/static/posters/dune2.jpg")
+    assert poster.status_code == 200
+    assert poster.headers["cache-control"] == "public, max-age=604800"
 
 
 def test_validation_does_not_echo_credentials(tmp_path):

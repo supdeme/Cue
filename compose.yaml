@@ -4,7 +4,12 @@ services:
     image: cinebridge:local
     restart: unless-stopped
     ports:
-      - "127.0.0.1:${CINEBRIDGE_PORT:-8766}:8766"
+      - "${CUE_BIND:-0.0.0.0}:${CUE_PORT:-${CINEBRIDGE_PORT:-8766}}:8766"
+    environment:
+      - CUE_SOURCE_URL=${CUE_SOURCE_URL:-}
+      - CUE_SOURCE_KIND=${CUE_SOURCE_KIND:-gateway}
+      - CUE_SOURCE_TOKEN=${CUE_SOURCE_TOKEN:-}
+      - CUE_SOURCE_ROOT=${CUE_SOURCE_ROOT:-/}
     volumes:
       - cinebridge-data:/data
     extra_hosts:

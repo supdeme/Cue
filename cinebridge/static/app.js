@@ -1,2014 +1,4156 @@
-"use strict";
-/* Watching Everything 前端。
- * 规则：不做切页/进场动画；不写内联 style 与内联事件（CSP）；后台刷新内容不变不动 DOM。 */
+(() => {
+  "use strict";
 
-const $ = (q, root = document) => root.querySelector(q);
-const $$ = (q, root = document) => [...root.querySelectorAll(q)];
-const esc = (s) =>
-  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-const enc = encodeURIComponent;
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const contentEl = $("#content");
+  const dockWrap = $("#dock-wrap");
+  const tabFeatured = $("#tab-featured");
+  const tabMine = $("#tab-mine");
+  const mineCountEl = $("#mine-count");
+  const openSheetBtn = $("#open-sheet-btn");
+  const openSheetLabel = $("#open-sheet-label");
+  const searchForm = $("#search-form");
+  const searchInput = $("#search-input");
+  const searchClear = $("#search-clear");
+  const drawerBackdrop = $("#drawer-backdrop");
+  const drawerContent = $("#drawer-content");
+  const dialogEl = $("#dialog");
+  const dialogContent = $("#dialog-content");
+  const modePill = $("#mode-pill");
+  const modeDot = $("#mode-dot");
+  const modeLabel = $("#mode-label");
+  const tasksPill = $("#tasks-pill");
+  const tasksPillLabel = $("#tasks-pill-label");
+  const syncDoubanTopBtn = $("#sync-douban-top");
+  const openSettingsBtn = $("#open-settings");
+  const brandLink = $("#brand-link");
+  const toastEl = $("#toast");
+  const toastText = $("#toast-text");
+  const toastAction = $("#toast-action");
+  const toastClose = $("#toast-close");
+  const announcer = $("#announcer");
+  const ambientCanvas = $("#ambient-canvas");
 
-const PAGES = ["search", "subscriptions", "tasks", "library", "connections", "setup"];
-const PAGE_TITLES = {
-  search: "找片",
-  subscriptions: "豆瓣片单",
-  tasks: "下载",
-  library: "片库",
-  connections: "设置",
-  setup: "开始使用",
-};
-const STATUS = {
-  queued: "排队中",
-  submitting: "正在提交",
-  submitted: "已交给 CD2",
-  downloading: "下载中",
-  downloaded: "正在校验文件",
-  completed: "已入库",
-  needs_review: "需要核对",
-  failed: "下载失败",
-  cancelled: "已取消",
-  waiting: "未找到资源",
-  baseline: "订阅前已标记",
-};
-const STATUS_NOTE = {
-  queued: "排队中，马上提交到 CD2",
-  submitting: "正在提交到 CD2",
-  submitted: "已交给 CD2，等待开始下载",
-  downloading: "CD2 正在下载",
-  downloaded: "下载完成，正在确认文件",
-  completed: "已入库，文件已确认",
-  needs_review: "没有收到 CD2 的明确回复，需要你在 CD2 里核对",
-  failed: "CD2 下载失败",
-  cancelled: "已取消，没有提交到 CD2",
-};
-const ACTIVE = ["queued", "submitting", "submitted", "downloading", "downloaded"];
-const ATTENTION = ["failed", "needs_review"];
-const KIND_NAME = { gateway: "云端检索", alist: "AList 资源源", json: "JSON 资源目录", cd2: "CD2 · 115" };
-const KIND_ICON = { gateway: "云", alist: "AL", json: "{ }", cd2: "CD" };
-const LIST_NAME = { wish: "想看", do: "在看", collect: "看过" };
-const VIDEO_EXT = /\.(mkv|mp4|m2ts|ts|iso|avi|rmvb|wmv|mov|webm|flv|m4v|vob)$/i;
+  /* ---------- 精确三次贝塞尔缓动求解器（打造电影级“慢-快-慢”节奏） ---------- */
 
-const state = {
-  page: "",
-  params: new URLSearchParams(),
-  routeKey: null,
-  epoch: 0,
-  html: "",
-  rendered: false,
-  connections: [],
-  tasks: null,
-  // 找片
-  query: "",
-  queryYear: null,
-  results: [],
-  errors: [],
-  searched: false,
-  searching: false,
-  searchError: "",
-  searchStart: 0,
-  searchCtl: null,
-  searchEpoch: 0,
-  film: "all",
-  quality: "all",
-  resultLimit: 24,
-  added: new Map(),
-  imported: [],
-  downloader: "",
-  exporting: "",
-  focusSearch: false,
-  note: "",
-  // 片单
-  subText: "",
-  // 片库
-  libText: "",
-  crumbsOpen: false,
-  libraryCount: null,
-  libraryCountAt: 0,
-  // 设置
-  testResults: {},
-};
+  function makeBezier(x1, y1, x2, y2) {
+    const cx = 3 * x1;
+    const bx = 3 * (x2 - x1) - cx;
+    const ax = 1 - cx - bx;
+    const cy = 3 * y1;
+    const by = 3 * (y2 - y1) - cy;
+    const ay = 1 - cy - by;
 
-const storage = {
-  get(area, key) {
-    try {
-      return window[area].getItem(key);
-    } catch {
-      return null;
-    }
-  },
-  set(area, key, value) {
-    try {
-      if (value === null) window[area].removeItem(key);
-      else window[area].setItem(key, value);
-    } catch {
-      /* 存储不可用时按默认处理 */
-    }
-  },
-};
+    const sampleX = (u) => ((ax * u + bx) * u + cx) * u;
+    const sampleY = (u) => ((ay * u + by) * u + cy) * u;
+    const sampleDerivX = (u) => (3 * ax * u + 2 * bx) * u + cx;
 
-/* ---------- 通用工具 ---------- */
-
-const pad = (n) => String(n).padStart(2, "0");
-function stamp(t, withDate = true) {
-  if (!t) return "";
-  const d = new Date(t * 1000);
-  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  return withDate ? `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${hm}` : hm;
-}
-const size = (n) =>
-  !n ? "" : n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(1) + " GB" : n >= 1024 ** 2 ? (n / 1024 ** 2).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
-const short = (s, n = 40) => {
-  const t = String(s || "");
-  return t.length > n ? t.slice(0, n) : t;
-};
-const drives = () => state.connections.filter((c) => c.kind === "cd2" && c.enabled);
-const sources = () => state.connections.filter((c) => c.kind !== "cd2" && c.enabled);
-
-function badge(s, text) {
-  const cls = ACTIVE.includes(s)
-    ? "active"
-    : s === "failed"
-      ? "danger"
-      : s === "needs_review"
-        ? "warning"
-        : s === "cancelled"
-          ? "nodot"
-          : s === "waiting"
-            ? "waiting"
-            : "muted";
-  return `<span class="badge ${cls}">${esc(text || STATUS[s] || s)}</span>`;
-}
-
-class FieldError extends Error {
-  constructor(message, field) {
-    super(message);
-    this.field = field;
-  }
-}
-
-async function api(path, body, method, signal) {
-  let res;
-  try {
-    res = await fetch("/api" + path, {
-      method: method || (body === undefined ? "GET" : "POST"),
-      headers: { "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal,
-    });
-  } catch (e) {
-    if (e.name === "AbortError") throw e;
-    throw Error("连不上本地服务，请确认 Watching Everything 正在运行。");
-  }
-  let data;
-  try {
-    data = await res.json();
-  } catch {
-    throw Error("连不上本地服务，请确认 Watching Everything 正在运行。");
-  }
-  if (!res.ok) throw Error(typeof data.detail === "string" ? data.detail : "请检查填写的内容。");
-  return data;
-}
-
-function announce(text) {
-  const el = $("#announcer");
-  el.textContent = "";
-  setTimeout(() => (el.textContent = text), 50);
-}
-
-/* 按钮忙碌态：禁用 + 进行时文字，返回恢复函数 */
-function busy(b, text) {
-  const original = b.textContent;
-  b.disabled = true;
-  b.textContent = text;
-  return () => {
-    if (!b.isConnected) return;
-    b.disabled = false;
-    b.textContent = original;
-  };
-}
-
-/* ---------- Toast ---------- */
-
-function toast(message, { error = false, action = null } = {}) {
-  const box = $("#toast");
-  const act = $("#toast-action");
-  $("#toast-text").textContent = message;
-  box.setAttribute("role", error ? "alert" : "status");
-  box.classList.toggle("error", error);
-  act.hidden = !action;
-  act.textContent = action ? action.label : "";
-  toast.action = action ? action.run : null;
-  $("#toast-close").hidden = !error;
-  clearTimeout(hideToast.timer);
-  box.hidden = false;
-  requestAnimationFrame(() => box.classList.add("show"));
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(hideToast, error ? 8000 : 4000);
-}
-function hideToast() {
-  const box = $("#toast");
-  box.classList.remove("show");
-  toast.action = null;
-  clearTimeout(hideToast.timer);
-  hideToast.timer = setTimeout(() => (box.hidden = true), motionOK() ? 260 : 0);
-}
-const toastError = (e) => toast(e.message || String(e), { error: true });
-
-/* ---------- 复制 ---------- */
-
-function copyFallback(value, success) {
-  const buffer = document.createElement("textarea");
-  buffer.className = "copy-buffer";
-  buffer.value = value;
-  buffer.setAttribute("aria-hidden", "true");
-  document.body.append(buffer);
-  buffer.select();
-  let copied = false;
-  try {
-    copied = document.execCommand("copy");
-  } catch {
-    /* 下面给可选中的文本 */
-  }
-  buffer.remove();
-  if (copied) return toast(success);
-  openDialog(
-    "复制",
-    `<p class="lead">浏览器没有允许直接复制，内容已选中，请按 ⌘C 复制。</p><textarea id="copy-value" class="copy-value" readonly aria-label="待复制内容">${esc(value)}</textarea>`,
-    `<button type="button" class="button" data-close>关闭</button>`,
-  );
-  $("#copy-value").focus();
-  $("#copy-value").select();
-}
-/* 点击当下就申请剪贴板写入（ClipboardItem 接受 Promise），避免等网络后失去用户手势 */
-async function copyText(valueOrPromise, success) {
-  const promise = Promise.resolve(valueOrPromise);
-  if (navigator.clipboard && window.ClipboardItem) {
-    try {
-      const item = new ClipboardItem({
-        "text/plain": promise.then((t) => new Blob([t], { type: "text/plain" })),
-      });
-      await navigator.clipboard.write([item]);
-      toast(success);
-      return;
-    } catch {
-      /* 解析失败会在下面重新抛出；剪贴板被拒则走兜底 */
-    }
-  }
-  const text = await promise;
-  copyFallback(text, success);
-}
-
-/* ---------- 路由 ---------- */
-
-function parseRoute() {
-  const raw = location.hash.slice(1);
-  const i = raw.indexOf("?");
-  const page = i < 0 ? raw : raw.slice(0, i);
-  return { page: PAGES.includes(page) ? page : "", params: new URLSearchParams(i < 0 ? "" : raw.slice(i + 1)), key: raw };
-}
-function go(hash) {
-  if (location.hash.slice(1) === hash) render();
-  else location.hash = hash;
-}
-function searchHash(q, extra = {}) {
-  const p = new URLSearchParams({ q, ...extra });
-  return "search?" + p.toString();
-}
-function libraryHash(path, driveId) {
-  const p = new URLSearchParams();
-  if (path) p.set("path", path);
-  if (driveId && drives().length > 1) p.set("drive", driveId);
-  const s = p.toString();
-  return "library" + (s ? "?" + s : "");
-}
-
-/* ---------- 动效：只在进入页面时入场、滚动到才出现；后台刷新一律不动 ---------- */
-
-const motionOK = () => !matchMedia("(prefers-reduced-motion: reduce)").matches;
-function moveNavIndicator() {
-  const nav = $("#nav");
-  let ind = $(".nav-ind", nav);
-  if (!ind) {
-    ind = document.createElement("span");
-    ind.className = "nav-ind";
-    ind.setAttribute("aria-hidden", "true");
-    nav.append(ind);
-  }
-  const a = $("#nav a.active");
-  if (!a) return ind.classList.remove("on");
-  ind.style.width = a.offsetWidth - 20 + "px";
-  ind.style.transform = `translateX(${a.offsetLeft + 10}px)`;
-  ind.classList.add("on");
-  // 第一次定位不滑动，之后切换才滑
-  if (!ind.dataset.ready) requestAnimationFrame(() => (ind.dataset.ready = "1"));
-}
-addEventListener("resize", moveNavIndicator);
-document.fonts?.ready.then(moveNavIndicator);
-
-let revealObserver;
-function revealOnScroll(el, delay = 0) {
-  el.classList.add("reveal");
-  if (delay) el.style.transitionDelay = delay + "ms";
-  if (!("IntersectionObserver" in window)) return el.classList.add("in");
-  revealObserver ||= new IntersectionObserver(
-    (entries) => {
-      for (const e of entries) {
-        if (!e.isIntersecting) continue;
-        e.target.classList.add("in");
-        revealObserver.unobserve(e.target);
+    return (t) => {
+      if (t <= 0) return 0;
+      if (t >= 1) return 1;
+      let u = t;
+      for (let i = 0; i < 6; i++) {
+        const dx = sampleX(u) - t;
+        if (Math.abs(dx) < 1e-6) break;
+        const d = sampleDerivX(u);
+        if (Math.abs(d) < 1e-6) break;
+        u -= dx / d;
       }
+      u = Math.max(0, Math.min(1, u));
+      return sampleY(u);
+    };
+  }
+
+  const easeRiseOut = makeBezier(0.22, 1.0, 0.36, 1.0);
+  const easeSlowFastSlow = makeBezier(0.68, 0.0, 0.14, 1.0);
+  const easeAmbient = makeBezier(0.22, 1.0, 0.36, 1.0);
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
+  /* ---------- 精选 4K 院线大片与手工校色光场色盘 ---------- */
+
+  const PALETTES = {
+    dune2: {
+      base: [162, 96, 20],
+      glow1: [226, 148, 42],
+      glow2: [142, 18, 11],
+      shadow: [88, 42, 10],
     },
-    { rootMargin: "0px 0px -8% 0px" },
-  );
-  revealObserver.observe(el);
-}
-function settleRise(root) {
-  $$(".rise, .rise-sm", root).forEach((el) => {
-    el.classList.remove("rise", "rise-sm");
-    el.style.animationDelay = "";
-  });
-}
-function rise(el, delay, small = false) {
-  el.style.animationDelay = delay + "ms";
-  el.classList.add(small ? "rise-sm" : "rise");
-}
-// 换页后的入场：标题依次浮现，列表前几行错落进场，首屏以下的区块滚到才出现
-function animateEnter(content) {
-  clearTimeout(animateEnter.timer);
-  if (!motionOK()) return;
-  content.classList.add("entering");
-  const fold = innerHeight * 0.92;
-  let t = 240;
-  for (const block of content.children) {
-    if (block.matches(".page-head, .hero")) continue;
-    const rows = block.matches(".list") ? [...block.children] : $$(".list > *", block);
-    if (rows.length) {
-      $$(".section-head, .segmented, .result-toolbar, .sub-card, .note", block).forEach((el) => rise(el, t, true));
-      rows.slice(0, 14).forEach((row, i) => {
-        if (row.getBoundingClientRect().top < fold) rise(row, t + 40 + i * 35, true);
-      });
-      t += 80;
-      continue;
+    oppenheimer: {
+      base: [134, 58, 14],
+      glow1: [220, 114, 26],
+      glow2: [122, 20, 12],
+      shadow: [38, 16, 10],
+    },
+    bladerunner2049: {
+      base: [16, 62, 78],
+      glow1: [24, 128, 150],
+      glow2: [206, 78, 22],
+      shadow: [11, 26, 38],
+    },
+    spiderverse: {
+      base: [92, 18, 44],
+      glow1: [192, 36, 68],
+      glow2: [212, 126, 28],
+      shadow: [28, 14, 48],
+    },
+    interstellar: {
+      base: [22, 46, 74],
+      glow1: [58, 102, 148],
+      glow2: [188, 124, 48],
+      shadow: [12, 22, 38],
+    },
+    budapest: {
+      base: [112, 44, 68],
+      glow1: [182, 80, 106],
+      glow2: [146, 88, 52],
+      shadow: [46, 18, 34],
+    },
+    inception: {
+      base: [20, 52, 70],
+      glow1: [48, 112, 140],
+      glow2: [152, 32, 28],
+      shadow: [12, 24, 36],
+    },
+    inthemoodforlove: {
+      base: [118, 18, 24],
+      glow1: [188, 38, 32],
+      glow2: [188, 118, 34],
+      shadow: [42, 10, 14],
+    },
+    district9: {
+      base: [122, 78, 26],
+      glow1: [192, 128, 46],
+      glow2: [96, 36, 20],
+      shadow: [38, 22, 12],
+    },
+    newpaintedskin: {
+      base: [88, 32, 36],
+      glow1: [158, 64, 58],
+      glow2: [142, 92, 38],
+      shadow: [30, 14, 18],
+    },
+    sintel: {
+      base: [26, 52, 78],
+      glow1: [64, 114, 158],
+      glow2: [176, 86, 36],
+      shadow: [12, 20, 34],
+    },
+  };
+
+  const FEATURED_FILMS = [
+    {
+      key: "feat-dune2",
+      title: "沙丘 2",
+      searchQuery: "沙丘 2",
+      year: 2024,
+      spec: "4K UHD · 杜比视界",
+      poster: "/static/posters/dune2.jpg",
+      paletteKey: "dune2",
+    },
+    {
+      key: "feat-oppenheimer",
+      title: "奥本海默",
+      searchQuery: "奥本海默",
+      year: 2023,
+      spec: "4K IMAX · 全景声",
+      poster: "/static/posters/oppenheimer.jpg",
+      paletteKey: "oppenheimer",
+    },
+    {
+      key: "feat-bladerunner2049",
+      title: "银翼杀手 2049",
+      searchQuery: "银翼杀手 2049",
+      year: 2017,
+      spec: "4K HDR · 全景声",
+      poster: "/static/posters/bladerunner2049.jpg",
+      paletteKey: "bladerunner2049",
+    },
+    {
+      key: "feat-spiderverse",
+      title: "蜘蛛侠：纵横宇宙",
+      searchQuery: "蜘蛛侠：纵横宇宙",
+      year: 2023,
+      spec: "4K 杜比视界 · 高码率",
+      poster: "/static/posters/spiderverse.jpg",
+      paletteKey: "spiderverse",
+    },
+    {
+      key: "feat-interstellar",
+      title: "星际穿越",
+      searchQuery: "星际穿越",
+      year: 2014,
+      spec: "4K IMAX · 全景声",
+      poster: "/static/posters/interstellar.jpg",
+      paletteKey: "interstellar",
+    },
+    {
+      key: "feat-inception",
+      title: "盗梦空间",
+      searchQuery: "盗梦空间",
+      year: 2010,
+      spec: "4K UHD · IMAX",
+      poster: "/static/posters/inception.jpg",
+      paletteKey: "inception",
+    },
+    {
+      key: "feat-budapest",
+      title: "布达佩斯大饭店",
+      searchQuery: "布达佩斯大饭店",
+      year: 2014,
+      spec: "4K 修复 · 高码率",
+      poster: "/static/posters/budapest.jpg",
+      paletteKey: "budapest",
+    },
+    {
+      key: "feat-inthemoodforlove",
+      title: "花样年华",
+      searchQuery: "花样年华",
+      year: 2000,
+      spec: "4K 大师修复版",
+      poster: "/static/posters/inthemoodforlove.jpg",
+      paletteKey: "inthemoodforlove",
+    },
+  ];
+
+  const LOCAL_POSTER_MATCHERS = [
+    { re: /沙丘\s*2|dune.*two/i, poster: "/static/posters/dune2.jpg", paletteKey: "dune2" },
+    { re: /奥本海默|oppenheimer/i, poster: "/static/posters/oppenheimer.jpg", paletteKey: "oppenheimer" },
+    { re: /银翼杀手\s*2049|blade\s*runner\s*2049/i, poster: "/static/posters/bladerunner2049.jpg", paletteKey: "bladerunner2049" },
+    { re: /纵横宇宙|across.*spider/i, poster: "/static/posters/spiderverse.jpg", paletteKey: "spiderverse" },
+    { re: /星际穿越|interstellar/i, poster: "/static/posters/interstellar.jpg", paletteKey: "interstellar" },
+    { re: /布达佩斯大饭店|grand\s*budapest/i, poster: "/static/posters/budapest.jpg", paletteKey: "budapest" },
+    { re: /盗梦空间|inception/i, poster: "/static/posters/inception.jpg", paletteKey: "inception" },
+    { re: /花样年华|mood\s*for\s*love/i, poster: "/static/posters/inthemoodforlove.jpg", paletteKey: "inthemoodforlove" },
+    { re: /第九区|district\s*9/i, poster: "/static/posters/district9.jpg", paletteKey: "district9" },
+    { re: /画皮|painted\s*skin/i, poster: "/static/posters/newpaintedskin.jpg", paletteKey: "newpaintedskin" },
+    { re: /sintel/i, poster: "/static/posters/sintel.jpg", paletteKey: "sintel" },
+  ];
+
+  const QR_CHANNEL_OPTIONS = [
+    { value: "alipaymini", label: "支付宝小程序通道（推荐 · 不挤占 NAS 登录）" },
+    { value: "wechatmini", label: "微信小程序通道（不挤占网页与电视端）" },
+    { value: "tv", label: "电视端通道" },
+    { value: "qandroid", label: "移动端通道" },
+    { value: "web", label: "网页端通道" },
+  ];
+
+  const copyFeedbackTimers = new WeakMap();
+
+  const state = {
+    data: null,
+    view: "home", // "home" | "setup"
+    deck: "featured", // "featured" | "mine"
+    savedPosByDeck: {
+      featured: 0, // len >= 8 默认停在第 1 张 (index 0 -> 显示 1 / 8)
+      mine: 0,
+    },
+    mineInitialized: false,
+    lastMineLen: -1,
+    // 120Hz 连续浮点物理与三段编舞状态
+    phys: {
+      pos: 0,
+      target: 0,
+      vel: 0,
+      rafId: 0,
+      lastTs: 0,
+      activeCenterIdx: -1,
+      activeCenterKey: "",
+      choreoMode: "intro", // "intro" | "switch" | "done"
+      choreoStart: 0,
+      rise: 0,
+      spread: 0,
+      depth3d: 0,
+      isDragging: false,
+      wheelSnapTimer: null,
+      mountedByVIdx: new Map(),
+    },
+    drag: null,
+    suppressClickUntil: 0,
+    query: "",
+    searchFilledFromCard: false,
+    filterRes: "all",
+    searching: false,
+    searchResults: null,
+    searchSeq: 0,
+    searchAbort: null,
+    magnetCache: new Map(),
+    magnetInflight: new Map(),
+    taskByRid: new Map(),
+    cachedDiagText: "",
+    drawerMode: "",
+    drawerClosingTimer: null,
+    returnToSheet: null,
+    overlayDepth: 0,
+    ignoringPopCount: 0,
+    sheetTab: "watchlist",
+    sheetFilter: "",
+    setupMode: "115",
+    settingsMode: "115",
+    qrApp: "alipaymini",
+    qr: null,
+    qrScope: "",
+    qrTimer: null,
+    qrPolling: false,
+    qrSessionId: 0,
+    folderBrowser: null,
+    folderReqSeq: 0,
+    lastFingerprint: "",
+    toastTimer: null,
+    pollTimer: null,
+    paletteCache: new Map(),
+    fallbackPosterCache: new Map(),
+    prefetchedPosters: new Set(),
+  };
+
+  function defaultDeckIndex(len) {
+    if (len <= 0) return 0;
+    if (len >= 8) return 0;
+    return Math.floor((len - 1) / 2);
+  }
+
+  /* ---------- 动态流体环境光场 Canvas 引擎（1.1s 绵长呼吸流转） ---------- */
+
+  const AmbientField = (() => {
+    const ctx = ambientCanvas.getContext("2d", { alpha: false });
+    let width = 0;
+    let height = 0;
+    let current = clonePalette(PALETTES.dune2);
+    let fromPal = clonePalette(PALETTES.dune2);
+    let targetPal = clonePalette(PALETTES.dune2);
+    let animStart = 0;
+    let animDuration = 1100;
+    let rafId = 0;
+    let grainPattern = null;
+
+    function clonePalette(p) {
+      return {
+        base: [...p.base],
+        glow1: [...p.glow1],
+        glow2: [...p.glow2],
+        shadow: [...p.shadow],
+      };
     }
-    const parts = block.matches(".tiles") ? [...block.children] : [block];
-    parts.forEach((el, i) => {
-      if (el.getBoundingClientRect().top < fold) rise(el, t + i * 90);
-      else revealOnScroll(el, i * 120);
-    });
-    t += 80;
-  }
-  animateEnter.timer = setTimeout(() => {
-    content.classList.remove("entering");
-    settleRise(content);
-  }, 1800);
-}
 
-function syncNav() {
-  $$("#nav a").forEach((a) => {
-    const on = a.dataset.page === state.page;
-    a.classList.toggle("active", on);
-    if (on) a.setAttribute("aria-current", "page");
-    else a.removeAttribute("aria-current");
-  });
-  moveNavIndicator();
-  const s = $(".settings-button");
-  s.classList.toggle("active", state.page === "connections");
-  if (state.page === "connections") s.setAttribute("aria-current", "page");
-  else s.removeAttribute("aria-current");
-}
-
-/* 只替换有变化的节点，保留未变化节点（焦点、滚动、下拉框都不动） */
-function morph(live, next) {
-  const a = [...live.children];
-  const b = [...next.children];
-  const textOnly = (el) => [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
-  const same =
-    a.length === b.length &&
-    a.every((x, i) => x.tagName === b[i].tagName && (x.dataset.key || "") === (b[i].dataset.key || "")) &&
-    !textOnly(live) &&
-    !textOnly(next);
-  if (!same) {
-    live.replaceChildren(...next.childNodes);
-    return;
-  }
-  a.forEach((x, i) => {
-    const y = b[i];
-    if (x.isEqualNode(y)) return;
-    const attrsSame =
-      x.attributes.length === y.attributes.length && [...x.attributes].every((at) => y.getAttribute(at.name) === at.value);
-    if (attrsSame && x.children.length && !["SELECT", "TEXTAREA", "PROGRESS"].includes(x.tagName)) morph(x, y);
-    else x.replaceWith(y);
-  });
-}
-function patch(target, html) {
-  const t = document.createElement("template");
-  t.innerHTML = html;
-  morph(target, t.content);
-}
-const FOCUS_KEYS = ["test", "edit", "delete", "cancel", "retry", "undo", "download", "copy", "folder", "sync", "subEdit", "search", "action", "filter", "quality", "key"];
-function focusKey(el) {
-  if (!el || el === document.body || !$("#content").contains(el)) return null;
-  if (el.id) return "#" + CSS.escape(el.id);
-  for (const k of FOCUS_KEYS) {
-    if (el.dataset[k] !== undefined) {
-      const attr = "data-" + k.replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
-      return `[${attr}="${CSS.escape(el.dataset[k])}"]`;
+    function lerp(a, b, t) {
+      return a + (b - a) * t;
     }
-  }
-  return null;
-}
-function restoreFocus(key) {
-  if (!key || (document.activeElement && document.activeElement !== document.body)) return;
-  const el = $(key, $("#content"));
-  if (el) el.focus({ preventScroll: true });
-}
-function focusH1() {
-  const h = $("#content h1");
-  if (h) h.focus({ preventScroll: true });
-}
 
-async function render({ silent = false } = {}) {
-  const r = parseRoute();
-  const epoch = ++state.epoch;
-  state.pendingKey = r.key;
-  state.inflight = true;
-  const routeChanged = r.key !== state.routeKey;
-  const previousPage = state.page;
-  state.page = r.page || "search";
-  state.params = r.params;
-  // 离开找片页后，上一条历史就不一定是片单了，「‹ 返回片单」改为直接跳回片单
-  if (state.page !== "search") state.cameFromSubs = false;
-  syncNav();
-  updateDock();
-  // 换页面或换文件夹都清空片库筛选，避免筛选条件带进看不到筛选框的子文件夹
-  if (routeChanged) state.libText = "";
-  state.renderSilent = silent;
-  const content = $("#content");
-  let loading;
-  if (!silent && routeChanged) {
-    loading = setTimeout(() => {
-      if (epoch !== state.epoch) return;
-      content.className = "";
-      content.innerHTML = head(PAGE_TITLES[state.page]) + '<div class="wrap"><div class="placeholder"></div><div class="placeholder"></div><div class="placeholder"></div></div>';
-      state.html = "";
-    }, 300);
-  }
-  let html;
-  try {
-    // 后台静默刷新只发页面自己需要的请求，连接列表沿用已有的
-    if (!silent || !state.connLoaded) {
-      state.connections = await api("/connections");
-      state.connLoaded = true;
+    function lerpRgb(c1, c2, t) {
+      return [
+        Math.round(lerp(c1[0], c2[0], t)),
+        Math.round(lerp(c1[1], c2[1], t)),
+        Math.round(lerp(c1[2], c2[2], t)),
+      ];
     }
-    if (epoch !== state.epoch) return;
-    if (!r.page && !state.connections.length && !state.rendered) {
-      history.replaceState(null, "", "#setup");
-      state.page = "setup";
-      syncNav();
-    }
-    html = await views[state.page]();
-  } catch (e) {
-    if (epoch !== state.epoch) return;
-    html = pageError(state.page, e.message);
-  }
-  clearTimeout(loading);
-  if (epoch !== state.epoch) return;
-  state.inflight = false;
-  if (silent && html === state.html) return;
-  const keep = focusKey(document.activeElement);
-  const enter = (routeChanged || !state.html) && !silent;
-  content.className = "page-" + state.page;
-  content.classList.toggle("search-active", state.page === "search" && searchActive());
-  if (routeChanged || !state.html) content.innerHTML = html;
-  else patch(content, html);
-  state.html = html;
-  state.routeKey = r.key;
-  afterRender[state.page]?.(routeChanged);
-  if (enter) animateEnter(content);
-  if (routeChanged && !silent) {
-    if (!afterRender.keepScroll) window.scrollTo(0, 0);
-    afterRender.keepScroll = false;
-    if (state.rendered && !state.focusSearch) focusH1();
-  } else restoreFocus(keep);
-  if (state.focusSearch && state.page === "search") {
-    state.focusSearch = false;
-    const q = $("#query");
-    if (q) {
-      q.focus({ preventScroll: true });
-      q.select();
-    }
-  }
-  state.rendered = true;
-}
 
-function head(title, desc = "", actions = "", extra = "") {
-  return `<div class="page-head wrap"><div class="head-text"><h1 tabindex="-1">${title}</h1>${desc ? `<p class="subtitle">${desc}</p>` : ""}${extra}</div>${actions ? `<div class="head-actions">${actions}</div>` : ""}</div>`;
-}
-function empty(title, desc = "", action = "") {
-  return `<div class="empty"><h3>${title}</h3>${desc ? `<p>${desc}</p>` : ""}${action ? `<div class="empty-action">${action}</div>` : ""}</div>`;
-}
-function pageError(page, message) {
-  // 找片页出错时标题和搜索框照常保留
-  if (page === "search") return heroHTML("", "") + `<div id="results" class="wrap results"><div class="notice">页面没有加载成功：${esc(message)}<button class="button small-button" data-action="refresh">重试</button></div></div>`;
-  return head(PAGE_TITLES[page]) + `<div class="wrap"><div class="notice">页面没有加载成功：${esc(message)}<button class="button small-button" data-action="refresh">重试</button></div></div>`;
-}
-
-/* ---------- 片名解析 ---------- */
-
-const AD_RE = /(www|\.com|\.net|\.org|\.cc|\.me|高清|首发|更多|访问|发布|下载|论坛|影视|字幕组|bt\d|电影天堂)/i;
-const TAG_WORDS = /字幕|音轨|配音|中字|中文|中英|双语|简繁|繁简|国语|粤语|国粤|多音轨|杜比|视界|版本|特效|原盘|电影|左右|半宽|全\d+集|\d+(?:\.\d+)?\s*G[B]?|HDR|4K|DIY|3D|BT|MKV|MP4|\d{3,4}p/gi;
-/* 方括号里去掉标签词后几乎没有汉字，就当作标签 */
-const isTag = (b) => (String(b).replace(TAG_WORDS, "").match(/[一-鿿]/g) || []).length < 2;
-function stripAds(raw) {
-  return String(raw)
-    .replace(/【([^】]*)】/g, (m, inner) => (AD_RE.test(inner) || isTag(inner) ? " " : ` ${inner} `))
-    .replace(/\[([^\]]*)\]/g, (m, inner) => (AD_RE.test(inner) || /www|\.(com|net|org|cc|me)/i.test(inner) ? " " : m))
-    .trim();
-}
-// "Death.on.the.Nile.2022.2160p.BluRay" -> { title: "Death on the Nile", year: 2022, quality: "4K" }
-function parseRelease(raw) {
-  let name = stripAds(String(raw).replace(VIDEO_EXT, "").replace(/\.(nfo|srt|ass|jpg|png|txt)$/i, ""));
-  const cjk = [...name.matchAll(/\[([^\]]+)\]/g)].map((m) => m[1]).find((b) => /[一-鿿]/.test(b) && !isTag(b));
-  name = name.replace(/\[[^\]]*\]/g, " ");
-  const year = name.match(/(?:^|[ ._(\-])((?:19|20)\d{2})(?=$|[ ._)\-])/);
-  const headPart = (year ? name.slice(0, year.index) : name.split(/[ ._](?:2160p|1080p|720p|4k|uhd|bluray|blu-ray|web|remux)/i)[0])
-    .replace(/[._]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  const tidy = (t) => t.replace(/[(（][^)）]*[)）]/g, "").replace(/[._]+/g, " ").trim();
-  const zhHead = (headPart.match(/[一-鿿][一-鿿·：:！0-9]*(?: [一-鿿][一-鿿·：:！0-9]*)*/) || [""])[0].trim();
-  const en = headPart.replace(/[一-鿿·：]+/g, " ").replace(/\s+/g, " ").trim();
-  const zh = zhHead || (cjk ? tidy(cjk) : "");
-  const quality = /2160p|4k|uhd/i.test(raw) ? "4K" : /1080p/i.test(raw) ? "1080p" : /720p/i.test(raw) ? "720p" : "";
-  let title = zh && en && headPart.indexOf(en) < headPart.indexOf(zh) ? headPart : zh || en;
-  title = title.replace(/^[\s\-_·]+|[\s\-_·]+$/g, "");
-  // 兜底：解析结果仍带网址或广告字样，或解析不出，就显示原名
-  if (!title || /www|\.com|\bcom\b/i.test(title)) title = String(raw);
-  return { title, year: year ? +year[1] : null, quality };
-}
-
-/* 搜索结果的片名规整：去编号前缀、方括号标签、4K 后缀，全角半角统一 */
-function normalizeTitle(t) {
-  let s = stripAds(t)
-    .replace(/\[([^\]]*)\]/g, (m, inner) => (/[一-鿿]/.test(inner) && !isTag(inner) ? ` ${inner} ` : " "))
-    .replace(/[[\]【】]/g, " ")
-    .replace(/^\s*\d{2,5}(?:[.、]\s*|\s+)/, "")
-    .replace(/\s*4k\s*$/i, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return s || String(t || "").trim();
-}
-/* 分组用的片名：中文片名 + 紧跟的单个英文词（如「犯罪现场 Zero」），续集后缀统一成数字，
- * 「1」「I」「二部曲」「合集」「1+2」这类去掉，归到第一部 */
-const SEQ_TAG = /^(?:3D|2D|4K|HDR|DV|DoVi|MKV|MP4|ISO|BD|WEB|DIY|UHD|REMUX|BluRay|HDTV|S\d+|E\d+|\d{3,4}p)$/i;
-function filmTitle(t, loose = false) {
-  const s = stripAds(t)
-    .replace(/[[【]([^\]】]*)[\]】]/g, (m, inner) => (/[一-鿿]/.test(inner) && !isTag(inner) ? ` | ${inner} | ` : " | "))
-    .replace(/[[\]【】]/g, " | ")
-    .replace(/^[\s|]*\d{2,5}(?:[.、]\s*|\s+)/, "")
-    .replace(/ⅠⅡ|Ⅰ\s*[+&]\s*Ⅱ|(?<![0-9])1\s*[+&-]\s*2(?![0-9])|\bI\s*[+&]\s*II\b/g, "合集")
-    .normalize("NFKC");
-  // 按方括号、加号、括号切段，取第一个能解析出中文片名的段
-  const re = /([^|+(（/]*)([|+(（/]|$)/g;
-  let m;
-  while ((m = re.exec(s)) && m[0]) {
-    const at = m[1].search(/[一-鿿]/);
-    if (at < 0) continue;
-    const seg = m[1].slice(at);
-    let head = seg.match(/^[一-鿿][一-鿿·：:！0-9]*(?:(?:IV|I{1,3})(?![a-z])|\s(?:IV|I{1,3})(?=\s*$|\s+(?:\d|3D)))?/)[0];
-    // 「沙丘4k」里的 4 是画质不是续集
-    if (/\d$/.test(head) && /^[kKpP]/.test(seg.slice(head.length))) head = head.replace(/\d+$/, "");
-    let title = head;
-    // 片名里紧跟的单个英文词（如「犯罪现场 Zero[全10集]」），要后面紧接方括号才算，避免把英文译名算进来
-    const word = seg.slice(head.length).match(/^[ .]([A-Za-z][A-Za-z0-9]+)\s*$/);
-    if (word && (m[2] === "|" || (loose && !m[2])) && !SEQ_TAG.test(word[1]) && !/^(?:IV|I{1,3})$/.test(word[1])) title += " " + word[1];
-    title = title
-      .replace(/(?:合集|全集|系列|[二三四五]部曲|[二三四五]部合集|加长版|导演剪辑版|未删减版|完整版)+$/, "")
-      .replace(/\s*IV$/, "4")
-      .replace(/\s*III$/, "3")
-      .replace(/\s*II$/, "2")
-      .replace(/(?<=[一-鿿])\s*I$/, "")
-      .replace(/(?<=[一-鿿])1$/, "")
-      .replace(/[\s：:·！]+$/, "")
-      .trim();
-    if (title) return title;
-  }
-  const n = normalizeTitle(t);
-  return n.split(/\s(?:2160p|1080p|720p|uhd|bluray|web)/i)[0].trim() || n;
-}
-
-/* ---------- 找片 ---------- */
-
-function searchActive() {
-  return !!(state.params.get("q") || state.searching || state.imported.length);
-}
-function dedupe(items) {
-  const seen = new Set();
-  return items.filter((r) => {
-    const k = r.name || r.title;
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
-}
-const rank = (r) => {
-  const n = r.name || r.title || "";
-  if (/remux|原盘|bdmv/i.test(n)) return 0;
-  if (/blu-?ray|bdrip/i.test(n)) return 1;
-  if (/web/i.test(n)) return 3;
-  return 2;
-};
-let groupCache = { results: null, groups: [], keyOf: new Map() };
-function filmGroups() {
-  if (groupCache.results === state.results) return groupCache.groups;
-  const map = new Map();
-  const keyOf = new Map();
-  for (const r of state.results) {
-    const title = filmTitle(r.title || r.name);
-    const key = title + "|" + (r.year || "");
-    keyOf.set(r, key);
-    if (!map.has(key)) map.set(key, { key, title, year: r.year || null, count: 0 });
-    map.get(key).count++;
-  }
-  // 年份未知的资源：同名的有年份组只有一个就并进去；有多个时按原名里的英文词和关键词找最像的那组，
-  // 只有一组明显更像才并，否则单独列为「年份未知」，宁可单列也不并错
-  const words = (r) => new Set(String(r.name || r.title || "").toLowerCase().match(/[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}/g) || []);
-  for (const g of [...map.values()]) {
-    if (g.year) continue;
-    const same = [...map.values()].filter((x) => x.title === g.title && x.year);
-    if (!same.length) continue;
-    const pools = same.map((x) => {
-      const pool = new Set();
-      for (const [r, k] of keyOf) if (k === x.key) for (const w of words(r)) pool.add(w);
-      return pool;
-    });
-    for (const [r, k] of [...keyOf]) {
-      if (k !== g.key) continue;
-      let target = same.length === 1 ? same[0] : null;
-      if (!target) {
-        // 只看能区分各组的词：所有组都有的词（画质、编码、片名英文）不算
-        const own = [...words(r)].filter((w) => !pools.every((p) => p.has(w)));
-        const scores = pools.map((p) => own.filter((w) => p.has(w)).length);
-        const best = Math.max(...scores);
-        if (best > 0 && scores.filter((x) => x === best).length === 1) target = same[scores.indexOf(best)];
+    function buildGrain() {
+      const g = document.createElement("canvas");
+      g.width = 128;
+      g.height = 128;
+      const gctx = g.getContext("2d");
+      const img = gctx.createImageData(128, 128);
+      const d = img.data;
+      let seed = 20261218;
+      for (let i = 0; i < d.length; i += 4) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        const v = (seed >>> 24) & 255;
+        d[i] = v;
+        d[i + 1] = v;
+        d[i + 2] = v;
+        d[i + 3] = 10;
       }
-      if (!target) continue;
-      target.count++;
-      g.count--;
-      keyOf.set(r, target.key);
+      gctx.putImageData(img, 0, 0);
+      grainPattern = ctx.createPattern(g, "repeat");
     }
-    if (!g.count) map.delete(g.key);
-  }
-  const groups = [...map.values()].sort((a, b) => b.count - a.count);
-  groupCache = { results: state.results, groups, keyOf };
-  return groups;
-}
-function filmKey(r) {
-  filmGroups();
-  return groupCache.keyOf.get(r);
-}
-function filmFiltered() {
-  return state.film === "all" ? state.results : state.results.filter((r) => filmKey(r) === state.film);
-}
-function visibleResults() {
-  return filmFiltered()
-    .filter((r) => state.quality === "all" || r.resolution === Number(state.quality))
-    .sort((a, b) => (b.resolution || 0) - (a.resolution || 0) || rank(a) - rank(b));
-}
-const qLabel = (r) => (r.resolution === 2160 ? "4K" : r.resolution ? r.resolution + "p" : "");
-function currentDownloader() {
-  const list = drives();
-  if (!list.length) return null;
-  const pick = list.find((c) => c.id === state.downloader) || list.find((c) => c.id === storage.get("localStorage", "we.lastDownloader")) || list[0];
-  state.downloader = pick.id;
-  return pick;
-}
 
-// 结果没有 size 时从原名里解析，例如 1.61GB、700MB
-function sizeFromName(name) {
-  const m = String(name || "").match(/(\d+(?:\.\d+)?)\s?(GB|GiB|G|MB|MiB|M)(?![a-z])/i);
-  if (!m) return 0;
-  return Number(m[1]) * 1024 ** (/^g/i.test(m[2]) ? 3 : 2);
-}
-function resultRow(r) {
-  const source = state.connections.find((c) => c.id === r.source_id);
-  const name40 = short(r.name || r.title);
-  const title = normalizeTitle(r.title || r.name);
-  const added = state.added.get(r.id);
-  let action;
-  if (!drives().length) action = `<button class="text-button" data-action="setup-drive">连接 115 后可存入</button>`;
-  else if (added) action = `<button class="primary small-button save-button" disabled>${esc(added)}</button>`;
-  else action = `<button class="primary small-button save-button" data-download="${esc(r.id)}" aria-label="存入 115：${esc(name40)}">存入 115</button>`;
-  // 只有一个搜索服务时不写来源；来源找不到时也不写
-  const srcName = sources().length > 1 ? source?.name || "" : "";
-  const meta = [qLabel(r) ? `<span class="q">${qLabel(r)}</span>` : "", [size(r.size || sizeFromName(r.name)), r.format === "torrent" ? "种子" : "磁力", srcName].filter(Boolean).map(esc).join(" · ")].join("");
-  return `<article class="result" data-key="${esc(r.id)}"><div class="result-main"><h3 tabindex="-1">${esc(title)}${r.year ? `<span class="small">${r.year}</span>` : ""}</h3>${r.name && r.name !== r.title ? `<p class="raw">${esc(r.name)}</p>` : ""}<p class="meta">${meta}</p></div><div class="result-actions"><button class="text-button copy-button" data-copy="${esc(r.id)}" aria-label="复制磁力：${esc(name40)}">复制磁力</button>${action}</div></article>`;
-}
-
-function saveLine() {
-  const list = drives();
-  if (!list.length) return `<p class="save-line">还没连接 115。<button class="text-button" data-action="setup-drive">去连接</button></p>`;
-  const d = currentDownloader();
-  const name =
-    list.length > 1
-      ? `<select id="downloader" class="inline-select" aria-label="保存到哪个 115">${list.map((c) => `<option value="${esc(c.id)}"${c.id === d.id ? " selected" : ""}>${esc(c.name)}</option>`).join("")}</select>`
-      : esc(d.name);
-  return `<p class="save-line">保存到 ${name}<span class="save-root"> · ${esc(d.config.root || "/")}</span></p>`;
-}
-
-function importedHTML() {
-  if (!state.imported.length) return "";
-  return `<section class="imported"><div class="section-head"><h2>刚导入</h2><button class="text-button" data-action="clear-imported">清除</button></div><div class="list">${state.imported.map(resultRow).join("")}</div></section>`;
-}
-
-function searchingHTML() {
-  return `<div class="searching"><p id="search-status">${esc(searchStatusText())}</p><button class="text-button" data-action="cancel-search">取消</button></div>`;
-}
-function searchStatusText() {
-  const sec = Math.floor((Date.now() - state.searchStart) / 1000);
-  if (sec < 5) return `正在搜索 ${sources().length || 1} 个搜索服务…`;
-  return `正在搜索，已用 ${sec} 秒…` + (sec >= 20 ? " 资源多的影片通常要 30 秒左右。" : "");
-}
-
-function resultsHTML() {
-  if (!state.searched) return "";
-  const notices = state.errors.map((e) => `<div class="notice">${esc(e.source)}没有返回结果：${esc(e.message)}</div>`).join("");
-  if (!state.results.length)
-    return notices + empty("没有找到资源", "换个片名，或只输入片名的前几个字。", '<button class="primary" data-nav="connections">检查搜索服务</button>');
-  const groups = filmGroups();
-  const filmed = filmFiltered();
-  const all = visibleResults();
-  const shown = all.slice(0, state.resultLimit);
-  let filmSelect = "";
-  if (groups.length > 1) {
-    const label = (g) => `${esc(g.title)} · ${g.year || "年份未知"} · ${g.count}`;
-    filmSelect = `<select id="film" class="inline-select film-select" aria-label="按影片筛选"><option value="all">全部影片 ${state.results.length}</option>${groups
-      .map((g) => `<option value="${esc(g.key)}"${g.key === state.film ? " selected" : ""}>${label(g)}</option>`)
-      .join("")}</select>`;
-  }
-  const qCount = (v) => (v === "all" ? filmed.length : filmed.filter((r) => r.resolution === Number(v)).length);
-  const tabs = `<div class="segmented" role="group" aria-label="按画质筛选">${[
-    ["all", "全部"],
-    ["2160", "4K"],
-    ["1080", "1080p"],
-    ["720", "720p"],
-  ]
-    .filter(([v]) => v === "all" || state.quality === v || qCount(v) > 0)
-    .map(([v, l]) => `<button data-quality="${v}" class="${state.quality === v ? "selected" : ""}" aria-pressed="${state.quality === v}">${l}<small>${qCount(v)}</small></button>`)
-    .join("")}</div>`;
-  const list = all.length ? `<div class="list" id="result-list">${shown.map(resultRow).join("")}</div>` : empty("这个画质下没有资源", "切换到「全部」查看其他版本。");
-  const more =
-    all.length > state.resultLimit
-      ? `<div class="load-more"><button class="button" data-action="more">显示更多</button><p>已显示 ${shown.length} / ${all.length}</p></div>`
-      : "";
-  const exportLine =
-    all.length > 100
-      ? `<p class="export-line"><button class="text-button" disabled>导出当前列表的磁力链接</button><span>先用影片或画质筛选到 100 条以内</span></p>`
-      : all.length
-        ? `<p class="export-line"><button class="text-button" data-action="export"${state.exporting ? " disabled" : ""}>${state.exporting || "导出当前列表的磁力链接"}</button></p>`
-        : "";
-  return `${notices}<div class="result-toolbar"><p class="count">找到 <strong>${state.results.length}</strong> 个资源</p><div class="filter-bar">${filmSelect}${tabs}</div></div>${saveLine()}${list}${more}${exportLine}`;
-}
-
-function resultsAreaHTML() {
-  let body = "";
-  if (state.searching) body = searchingHTML();
-  else if (state.searchError) body = `<div class="notice">${esc(state.searchError)}</div>`;
-  else if (state.params.get("q") || state.page !== "search") body = resultsHTML();
-  return importedHTML() + body;
-}
-
-function paintResults({ animate = false, from = 0 } = {}) {
-  const box = $("#results");
-  if (!box) return;
-  const keep = focusKey(document.activeElement);
-  box.innerHTML = resultsAreaHTML();
-  // 新结果、换筛选时行错落浮现；更新按钮状态之类的重绘不动
-  if (animate && motionOK()) {
-    $$(".result-toolbar, .segmented", box).forEach((el) => rise(el, 0, true));
-    $$("#result-list > *", box)
-      .slice(from, from + 14)
-      .forEach((row, i) => rise(row, 60 + i * 35, true));
-    clearTimeout(paintResults.timer);
-    paintResults.timer = setTimeout(() => settleRise(box), 1400);
-  }
-  $("#content").classList.toggle("search-active", searchActive());
-  const btn = $("#search-submit");
-  if (btn) {
-    btn.textContent = state.searching ? "搜索中…" : "搜索";
-    btn.setAttribute("aria-disabled", String(state.searching));
-  }
-  restoreFocus(keep);
-}
-
-function searchNote(html) {
-  const el = $("#search-note");
-  if (!el) return;
-  el.innerHTML = html;
-  el.hidden = !html;
-}
-
-async function runSearch(query, year) {
-  state.searchCtl?.abort();
-  const ctl = new AbortController();
-  state.searchCtl = ctl;
-  const epoch = ++state.searchEpoch;
-  const startHash = location.hash.slice(1);
-  state.query = query;
-  state.queryYear = year || null;
-  state.searching = true;
-  state.searchError = "";
-  state.searchStart = Date.now();
-  searchNote("");
-  paintResults();
-  clearInterval(runSearch.timer);
-  runSearch.timer = setInterval(() => {
-    const el = $("#search-status");
-    if (el && state.searching) el.textContent = searchStatusText();
-  }, 1000);
-  try {
-    const data = await api("/search?q=" + enc(query), undefined, "GET", ctl.signal);
-    if (epoch !== state.searchEpoch) return;
-    state.results = dedupe(data.items || []);
-    state.errors = data.errors || [];
-    state.searched = true;
-    // 只有真正完成的搜索才记为「上一次搜索」，和当前结果一一对应
-    state.lastSearch = { query, year: year || null, hash: startHash };
-    state.quality = "all";
-    state.resultLimit = 24;
-    state.film = "all";
-    if (year) {
-      const want = filmTitle(query, true);
-      const g = filmGroups().find((x) => x.year === Number(year) && (x.title === want || x.title.includes(want) || want.includes(x.title)));
-      if (g) state.film = g.key;
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      width = Math.max(320, Math.floor(window.innerWidth * dpr));
+      height = Math.max(320, Math.floor(window.innerHeight * dpr));
+      ambientCanvas.width = width;
+      ambientCanvas.height = height;
+      if (!grainPattern) buildGrain();
+      draw(current);
     }
-    announce(state.results.length ? `找到 ${state.results.length} 个资源` : "没有找到资源");
-  } catch (e) {
-    if (e.name === "AbortError") return;
-    if (epoch !== state.searchEpoch) return;
-    state.searched = false;
-    state.searchError = e.message;
-  } finally {
-    if (epoch === state.searchEpoch) {
-      clearInterval(runSearch.timer);
-      state.searching = false;
-      state.searchCtl = null;
-      if (state.page === "search") paintResults({ animate: true });
-    }
-  }
-}
-function cancelSearch() {
-  if (!state.searching) return;
-  state.searchCtl?.abort();
-  state.searchEpoch++;
-  clearInterval(runSearch.timer);
-  state.searching = false;
-  state.searchCtl = null;
-  // 回到搜索前：有旧结果就显示旧结果，没有就回首页
-  if (state.searched && state.lastSearch) {
-    state.query = state.lastSearch.query;
-    state.queryYear = state.lastSearch.year;
-    history.replaceState(null, "", "#" + state.lastSearch.hash);
-    state.routeKey = state.pendingKey = location.hash.slice(1);
-    state.params = parseRoute().params;
-    // 恢复的上一次搜索不是从片单来的，就去掉「‹ 返回片单」那一行
-    if (state.params.get("from") !== "subscriptions") $("#from-line")?.remove();
-    const q = $("#query");
-    if (q) q.value = state.query;
-    paintResults();
-    q?.focus();
-  } else {
-    history.replaceState(null, "", "#search");
-    state.focusSearch = true;
-    render();
-  }
-}
 
-async function submitSearch(raw) {
-  const query = raw.trim();
-  if (!query) return;
-  if (query.startsWith("magnet:?")) {
-    const dn = new URLSearchParams(query.slice(8)).get("dn") || "导入的磁力资源";
+    function rgba(rgb, a) {
+      return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${a})`;
+    }
+
+    function drawOrb(cx, cy, radius, rgb, alpha) {
+      const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+      grad.addColorStop(0, rgba(rgb, alpha));
+      grad.addColorStop(0.5, rgba(rgb, alpha * 0.56));
+      grad.addColorStop(1, rgba(rgb, 0));
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
+    }
+
+    function draw(pal) {
+      if (!width || !height) return;
+      const maxDim = Math.max(width, height);
+
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = `rgb(${pal.base[0]}, ${pal.base[1]}, ${pal.base[2]})`;
+      ctx.fillRect(0, 0, width, height);
+
+      drawOrb(width * 0.14, height * 0.84, maxDim * 0.74, pal.shadow, 0.76);
+      drawOrb(width * 0.88, height * 0.12, maxDim * 0.58, pal.shadow, 0.52);
+      drawOrb(width * 0.44, height * 0.3, maxDim * 0.84, pal.glow1, 0.88);
+      drawOrb(width * 0.82, height * 0.88, maxDim * 0.7, pal.glow2, 0.9);
+      drawOrb(width * 0.5, height * 0.48, maxDim * 0.44, pal.glow1, 0.32);
+
+      if (grainPattern) {
+        ctx.fillStyle = grainPattern;
+        ctx.fillRect(0, 0, width, height);
+      }
+    }
+
+    function tick(now) {
+      const rawT = clamp((now - animStart) / animDuration, 0, 1);
+      const t = easeAmbient(rawT);
+      current = {
+        base: lerpRgb(fromPal.base, targetPal.base, t),
+        glow1: lerpRgb(fromPal.glow1, targetPal.glow1, t),
+        glow2: lerpRgb(fromPal.glow2, targetPal.glow2, t),
+        shadow: lerpRgb(fromPal.shadow, targetPal.shadow, t),
+      };
+      draw(current);
+      if (rawT < 1) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        rafId = 0;
+      }
+    }
+
+    function transitionTo(nextPal, duration = 1100) {
+      if (!nextPal) return;
+      fromPal = clonePalette(current);
+      targetPal = clonePalette(nextPal);
+      if (duration <= 0) {
+        current = clonePalette(nextPal);
+        draw(current);
+        return;
+      }
+      animStart = performance.now();
+      animDuration = duration;
+      if (!rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
+    }
+
+    window.addEventListener("resize", resize);
+    resize();
+
+    return { transitionTo, resize };
+  })();
+
+  /* ---------- 同源 Canvas 海报色彩提取 ---------- */
+
+  function rgbToHsl(r, g, b) {
+    const rn = r / 255;
+    const gn = g / 255;
+    const bn = b / 255;
+    const max = Math.max(rn, gn, bn);
+    const min = Math.min(rn, gn, bn);
+    let h = 0;
+    let s = 0;
+    const l = (max + min) / 2;
+    if (max !== min) {
+      const d = max - min;
+      s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0);
+      else if (max === gn) h = (bn - rn) / d + 2;
+      else h = (rn - gn) / d + 4;
+      h *= 60;
+    }
+    return [h, s, l];
+  }
+
+  function hslToRgb(h, s, l) {
+    const hue = ((h % 360) + 360) % 360;
+    const c = (1 - Math.abs(2 * l - 1)) * s;
+    const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+    const m = l - c / 2;
+    let r1 = 0;
+    let g1 = 0;
+    let b1 = 0;
+    if (hue < 60) [r1, g1, b1] = [c, x, 0];
+    else if (hue < 120) [r1, g1, b1] = [x, c, 0];
+    else if (hue < 180) [r1, g1, b1] = [0, c, x];
+    else if (hue < 240) [r1, g1, b1] = [0, x, c];
+    else if (hue < 300) [r1, g1, b1] = [x, 0, c];
+    else [r1, g1, b1] = [c, 0, x];
+    return [
+      Math.round((r1 + m) * 255),
+      Math.round((g1 + m) * 255),
+      Math.round((b1 + m) * 255),
+    ];
+  }
+
+  function sanitizeCinemaHue(h) {
+    if (h > 46 && h < 175) {
+      return h < 92 ? 36 : 202;
+    }
+    return h;
+  }
+
+  function samplePaletteFromImage(imgEl, cacheKey) {
+    if (cacheKey && state.paletteCache.has(cacheKey)) {
+      return state.paletteCache.get(cacheKey);
+    }
     try {
-      const item = await api("/import", { title: dn.slice(0, 200), magnet: query });
-      addImported(item);
-      $("#query").value = "";
-    } catch (e) {
-      toastError(e);
-    }
-    return;
-  }
-  if (!sources().length) {
-    searchNote('还没有连接搜索服务。<a class="text-button" href="#setup">去连接</a>');
-    return;
-  }
-  if (query.length > 100) {
-    searchNote("关键词最多 100 个字。");
-    return;
-  }
-  if (state.searching && state.query === query) return;
-  const hash = searchHash(query);
-  if (location.hash.slice(1) !== hash) history.pushState(null, "", "#" + hash);
-  state.routeKey = hash;
-  state.pendingKey = hash;
-  state.params = parseRoute().params;
-  state.cameFromSubs = false;
-  $("#from-line")?.remove();
-  await runSearch(query, null);
-}
+      const w = 32;
+      const h = 44;
+      const c = document.createElement("canvas");
+      c.width = w;
+      c.height = h;
+      const cctx = c.getContext("2d", { willReadFrequently: true });
+      cctx.drawImage(imgEl, 0, 0, w, h);
+      const data = cctx.getImageData(0, 0, w, h).data;
 
-function addImported(item) {
-  state.imported = [item, ...state.imported.filter((x) => x.id !== item.id)];
-  toast("已导入，点「存入 115」开始下载");
-  if (state.page === "search") paintResults();
-  else go("search");
-}
+      const buckets = Array.from({ length: 12 }, () => ({ weight: 0, hSum: 0, sSum: 0 }));
+      for (let i = 0; i < data.length; i += 4) {
+        const [hue, sat, lig] = rgbToHsl(data[i], data[i + 1], data[i + 2]);
+        if (lig < 0.1 || lig > 0.88 || sat < 0.14) continue;
+        const idx = Math.floor(hue / 30) % 12;
+        const wgt = sat * (1 - Math.abs(lig - 0.48));
+        buckets[idx].weight += wgt;
+        buckets[idx].hSum += hue * wgt;
+        buckets[idx].sSum += sat * wgt;
+      }
 
-/* ---------- 页面 ---------- */
+      const ranked = buckets
+        .filter((b) => b.weight > 0.2)
+        .sort((a, b) => b.weight - a.weight);
 
-const NARROW = window.matchMedia("(max-width: 734px)");
-const queryPlaceholder = () => (NARROW.matches ? "片名或磁力链接" : "输入片名，或粘贴磁力链接");
-NARROW.addEventListener("change", () => {
-  const q = $("#query");
-  if (q) q.placeholder = queryPlaceholder();
-});
+      if (!ranked.length) return PALETTES.interstellar;
 
-/* 找片页标题区和搜索框，不依赖任何网络请求 */
-function heroHTML(q) {
-  const from = state.params.get("from") === "subscriptions";
-  const src = sources().length;
-  const drv = drives().length;
-  const status = [
-    src ? `已连接 ${src} 个搜索服务` : '<a class="warn-link" href="#setup">还没有连接搜索服务</a>',
-    drv ? "已连接 115" : '<a class="warn-link" href="#setup">还没有连接 115</a>',
-    '<button class="text-button" data-action="import">导入种子</button>',
-  ].join('<span class="dot-sep"> · </span>');
-  const fromLine = from && q ? `<p class="from-line" id="from-line"><button class="text-button" data-action="back-subs">‹ 返回片单</button><span>正在为豆瓣片单里的《${esc(q)}》找资源</span></p>` : "";
-  const inputValue = q || (state.searching ? state.query : "");
-  return `<section class="hero"><div class="hero-inner">${fromLine}<h1 tabindex="-1">从这开始你的私人影音库</h1><p class="intro">搜索影片，选一个版本存入你的 115。</p><form class="search-form" id="search-form" role="search"><svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 21l-5-5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0"/></svg><input id="query" type="text" aria-label="搜索片名" placeholder="${queryPlaceholder()}" value="${esc(inputValue)}" maxlength="16384" autocomplete="off" enterkeyhint="search"><button class="primary" id="search-submit" type="submit" aria-disabled="${state.searching}">${state.searching ? "搜索中…" : "搜索"}</button></form><p class="search-note" id="search-note"${state.note ? "" : " hidden"}>${state.note}</p><p class="search-under">${status}</p></div></section>`;
-}
+      const p1 = ranked[0];
+      const h1 = sanitizeCinemaHue(p1.hSum / p1.weight);
+      const s1 = clamp((p1.sSum / p1.weight) * 1.28, 0.46, 0.82);
 
-const views = {
-  async search() {
-    const q = state.params.get("q") || "";
-    const drv = drives().length;
-    const results = `<div id="results" class="wrap results">${q && state.query === q ? resultsAreaHTML() : importedHTML()}</div>`;
-    return heroHTML(q) + results;
-  },
+      const p2 = ranked.find((b) => Math.abs(b.hSum / b.weight - h1) > 35) || ranked[1] || p1;
+      const rawH2 = p2 === p1 ? (h1 + 38) % 360 : p2.hSum / p2.weight;
+      const h2 = sanitizeCinemaHue(rawH2);
+      const s2 = clamp((p2.sSum / p2.weight) * 1.3, 0.48, 0.84);
 
-  async tasks() {
-    // 后台静默刷新时任务列表刚由 refreshTasks 取回，不再重复请求
-    const tasks = state.renderSilent && state.tasks ? state.tasks : await api("/tasks");
-    if (tasks !== state.tasks) applyTasks(tasks);
-    const headHTML = head("下载", "存入 115 的任务和进度。", '<button class="button small-button refresh-button" data-action="refresh-tasks">刷新</button>');
-    if (!tasks.length)
-      return headHTML + `<div class="wrap">${empty("还没有下载任务", "在找片里点「存入 115」，任务会出现在这里。", '<a class="primary" href="#search">去找片</a>')}</div>`;
-    const byTime = (a, b) => (b.created || 0) - (a.created || 0);
-    const need = tasks.filter((t) => ATTENTION.includes(t.status)).sort(byTime);
-    const running = tasks.filter((t) => ACTIVE.includes(t.status)).sort(byTime);
-    const done = [...tasks.filter((t) => t.status === "completed").sort(byTime), ...tasks.filter((t) => t.status === "cancelled").sort(byTime)];
-    const doneShown = state.showAllDone ? done : done.slice(0, 20);
-    const group = (key, title, list, extra = "") =>
-      list.length ? `<section class="group" data-key="${key}"><div class="section-head"><h2>${title} <span class="count-num">${list.length}</span></h2></div><div class="list">${list.map(taskRow).join("")}</div>${extra}</section>` : "";
-    return (
-      headHTML +
-      `<div class="wrap">${group("need", "需要处理", need)}${group("running", "进行中", running)}${group(
-        "done",
-        "已完成",
-        doneShown,
-        done.length > 20 && !state.showAllDone ? `<div class="load-more"><button class="button" data-action="all-done">显示全部 ${done.length} 条</button></div>` : "",
-      )}</div>`
-    );
-  },
-
-  async subscriptions() {
-    const [subs, items, tasks] = await Promise.all([api("/subscriptions"), api("/watchlist"), api("/tasks")]);
-    applyTasks(tasks);
-    state.watch = items;
-    state.subs = subs;
-    const headHTML = head("豆瓣片单", "在豆瓣标记想看，这里会自动找资源并存入 115。", '<button class="primary small-button" data-action="subscription">添加豆瓣片单</button>');
-    if (!subs.length && !items.length)
-      return headHTML + `<div class="wrap">${empty("还没有订阅豆瓣片单", "填入豆瓣用户 ID，之后在豆瓣标记想看的影片会自动找资源。", '<button class="primary" data-action="subscription">添加豆瓣片单</button>')}</div>`;
-    const cards = subs.map(subCard).join("");
-    const list = items.length
-      ? `<section class="watch"><div class="section-head"><h2>片单</h2></div><div class="watch-tools"><div id="watch-tabs">${watchTabsHTML()}</div><div class="filter-box"><input id="watch-filter" type="search" placeholder="筛选片名" aria-label="筛选片名" value="${esc(state.subText)}" autocomplete="off"><button class="text-button" data-action="clear-watch"${state.subText ? "" : " hidden"}>清除</button></div></div><div id="watch-list">${watchListHTML()}</div></section>`
-      : "";
-    return headHTML + `<div class="wrap">${cards ? `<div class="cards">${cards}</div>` : ""}${list}<p class="hint">只读取公开片单。遇到验证码或页面读取不完整时，这一轮同步会停止，已有记录不变。</p></div>`;
-  },
-
-  async library() {
-    const list = drives();
-    if (!list.length)
-      return head("片库") + `<div class="wrap">${empty("还没有连接 115", "连接 CD2 后可以在这里浏览 115 里的影片。", '<a class="primary" href="#setup">去连接</a>')}</div>`;
-    const drive = list.find((c) => c.id === state.params.get("drive")) || list[0];
-    const path = state.params.get("path") || "";
-    const switcher =
-      list.length > 1
-        ? `<select id="library-drive" class="inline-select" aria-label="选择片库">${list.map((c) => `<option value="${esc(c.id)}"${c.id === drive.id ? " selected" : ""}>${esc(c.name)}</option>`).join("")}</select>`
-        : "";
-    const actions = switcher + '<button class="button small-button refresh-button" data-action="refresh">刷新</button>';
-    let data;
-    try {
-      data = await api("/library/browse?connection_id=" + enc(drive.id) + "&path=" + enc(path));
+      const pal = {
+        base: hslToRgb(h1, s1 * 0.86, 0.23),
+        glow1: hslToRgb(h1, s1, 0.43),
+        glow2: hslToRgb(h2, s2, 0.34),
+        shadow: hslToRgb(h1, s1 * 0.7, 0.11),
+      };
+      if (cacheKey) state.paletteCache.set(cacheKey, pal);
+      return pal;
     } catch {
-      state.lib = null;
-      return (
-        head(path ? esc(parseRelease(path.split("/").filter(Boolean).pop() || "").title) : "片库", "", actions) +
-        `<div class="wrap"><div class="notice">片库暂时无法读取，请检查 CD2 连接。<button class="button small-button" data-action="refresh">重试</button><a class="button small-button" href="#connections">去设置</a></div></div>`
+      return PALETTES.dune2;
+    }
+  }
+
+  /* ---------- 35mm 胶片级有字兜底封面（侧翼亦可一眼辨认片名与年份） ---------- */
+
+  function wrapCanvasText(ctx, text, maxWidth, maxLines) {
+    const chars = Array.from(String(text || "").trim() || "未命名影片");
+    const lines = [];
+    let cur = "";
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i];
+      const next = cur + ch;
+      if (ctx.measureText(next).width > maxWidth && cur) {
+        lines.push(cur);
+        if (lines.length >= maxLines) {
+          const last = lines[maxLines - 1];
+          lines[maxLines - 1] = Array.from(last).slice(0, Math.max(1, Array.from(last).length - 1)).join("") + "…";
+          return lines;
+        }
+        cur = ch;
+      } else {
+        cur = next;
+      }
+    }
+    if (cur) lines.push(cur);
+    return lines;
+  }
+
+  function makeFallbackPoster(title, year) {
+    const clean = cleanMovieTitle(title);
+    const key = `${clean}|${year || ""}`;
+    if (state.fallbackPosterCache.has(key)) {
+      return state.fallbackPosterCache.get(key);
+    }
+    const c = document.createElement("canvas");
+    c.width = 480;
+    c.height = 706;
+    const g = c.getContext("2d");
+
+    let hash = 0;
+    for (let i = 0; i < clean.length; i++) {
+      hash = (hash * 31 + clean.charCodeAt(i)) >>> 0;
+    }
+    const hues = [28, 204, 346, 222, 16];
+    const hue = hues[hash % hues.length];
+    const topRgb = hslToRgb(hue, 0.56, 0.24);
+    const botRgb = hslToRgb((hue + 24) % 360, 0.6, 0.08);
+
+    const bg = g.createLinearGradient(0, 0, 480, 706);
+    bg.addColorStop(0, `rgb(${topRgb[0]}, ${topRgb[1]}, ${topRgb[2]})`);
+    bg.addColorStop(1, `rgb(${botRgb[0]}, ${botRgb[1]}, ${botRgb[2]})`);
+    g.fillStyle = bg;
+    g.fillRect(0, 0, 480, 706);
+
+    const spot = g.createRadialGradient(240, 260, 12, 240, 260, 340);
+    const glowRgb = hslToRgb(hue, 0.72, 0.45);
+    spot.addColorStop(0, `rgba(${glowRgb[0]}, ${glowRgb[1]}, ${glowRgb[2]}, 0.38)`);
+    spot.addColorStop(1, "rgba(0, 0, 0, 0)");
+    g.fillStyle = spot;
+    g.fillRect(0, 0, 480, 706);
+
+    g.strokeStyle = "rgba(255, 255, 255, 0.15)";
+    g.lineWidth = 1.5;
+    g.strokeRect(28, 28, 424, 650);
+
+    g.fillStyle = "rgba(255, 255, 255, 0.44)";
+    g.font = '500 14px "Source Han Sans SC", "PingFang SC", sans-serif';
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText("CUE CINEMA", 240, 72);
+
+    // 正中央电影级克制片名与年份排版（处于 y=230..390 黄金视觉区，不被底部标题层遮挡）
+    const charCount = Array.from(clean).length;
+    const fontSize = charCount <= 5 ? 44 : charCount <= 10 ? 36 : 30;
+    const lineHeight = Math.round(fontSize * 1.36);
+    g.font = `600 ${fontSize}px "Source Han Sans SC", "PingFang SC", sans-serif`;
+    const lines = wrapCanvasText(g, clean, 356, 3);
+    const totalH = lines.length * lineHeight;
+    const startY = 300 - totalH / 2 + lineHeight / 2;
+
+    g.shadowColor = "rgba(0, 0, 0, 0.42)";
+    g.shadowBlur = 16;
+    g.shadowOffsetY = 3;
+    g.fillStyle = "rgba(255, 255, 255, 0.92)";
+    for (let i = 0; i < lines.length; i++) {
+      g.fillText(lines[i], 240, startY + i * lineHeight);
+    }
+    g.shadowBlur = 0;
+    g.shadowOffsetY = 0;
+
+    // 标题下方极细装饰短线与年份
+    const ruleY = startY + (lines.length - 1) * lineHeight + fontSize * 0.86;
+    g.strokeStyle = "rgba(255, 255, 255, 0.28)";
+    g.lineWidth = 1.2;
+    g.beginPath();
+    g.moveTo(208, ruleY);
+    g.lineTo(272, ruleY);
+    g.stroke();
+
+    if (year) {
+      g.fillStyle = "rgba(255, 255, 255, 0.62)";
+      g.font = '500 17px "Source Han Sans SC", "PingFang SC", sans-serif';
+      g.fillText(String(year), 240, ruleY + 26);
+    }
+
+    const url = c.toDataURL("image/jpeg", 0.9);
+    state.fallbackPosterCache.set(key, url);
+    return url;
+  }
+
+  /* ---------- 基础工具与片名/磁力清洗智能排序函数 ---------- */
+
+  function esc(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function cleanMovieTitle(raw) {
+    let s = String(raw || "").trim();
+    if (!s) return "未命名影片";
+    s = s.replace(/^\d{3,6}[\s._-]+(?=[A-Za-z\u4e00-\u9fff\[【])/, "");
+    let base = s.split("[")[0].split("【")[0].trim();
+    if (!base && /^[\[【]([^\]】]+)[\]】]/.test(s)) {
+      base = s.match(/^[\[【]([^\]】]+)[\]】]/)[1].trim();
+    }
+    base = (base || s)
+      .replace(/\s+公开短片验收$/, "")
+      .replace(/(?<=[\u4e00-\u9fff])(?:4k|2160p|1080p|uhd)\b/gi, "")
+      .trim();
+    return base || s;
+  }
+
+  function formatSearchDisplayTitle(item) {
+    let s = String(item?.name || item?.title || "").trim();
+    if (!s) return "未命名资源";
+    s = s.replace(/\.torrent$/i, "");
+    // 剥离无意义前导论坛编号（如 2200. / 2857. / 1017.），但若本身只有数字片名则保留
+    s = s.replace(/^\d{3,6}[\s._-]+(?=[A-Za-z\u4e00-\u9fff\[【])/, "");
+    // 剥离尾部资源站网址水印与纯流水号后缀（如 [4ksj.com]、-62637）
+    s = s.replace(/\[(?:4ksj\.com|www\.[^\]]+)\]/gi, "");
+    s = s.replace(/-\d{4,6}$/, "");
+    // 拆分年份与分辨率连点（如 2024.2160p -> 2024 2160p），同时保护小数点与声道数（64.36、5.1、7.1）
+    s = s.replace(/\b((?:19|20)\d{2})\.(?=\d{3,4}[pi]\b)/gi, "$1 ");
+    s = s.replace(/(^|[^\d])[._]+(?=[^\d]|$)/g, "$1 ");
+    s = s.replace(/([\u4e00-\u9fffA-Za-z\])】])\.(?=\d)/g, "$1 ");
+    s = s.replace(/(\d)\.(?=[\u4e00-\u9fffA-Za-z\[(【])/g, "$1 ");
+    s = s.replace(/_+/g, " ");
+    s = s.replace(/\s{2,}/g, " ").trim();
+    return s || String(item?.title || "未命名资源");
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return "";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    let v = n;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i += 1;
+    }
+    return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
+  }
+
+  function extractSizeFromName(name) {
+    const s = String(name || "");
+    const m = s.match(/(\d+(?:\.\d+)?)\s*(TB|GB|MB|T|G|M)(?![A-Za-z])/i);
+    if (!m) return "";
+    const num = Number(m[1]);
+    if (!Number.isFinite(num) || num <= 0) return "";
+    const rawUnit = m[2].toUpperCase();
+    const unit = rawUnit.length === 1 ? `${rawUnit}B` : rawUnit;
+    return `${num >= 100 ? num.toFixed(1) : m[1]} ${unit}`;
+  }
+
+  function parseSizeBytes(item) {
+    const direct = Number(item?.size) || 0;
+    if (direct > 0) return direct;
+    const m = String(item?.name || "").match(/(\d+(?:\.\d+)?)\s*(TB|GB|MB|T|G|M)(?![A-Za-z])/i);
+    if (!m) return 0;
+    const v = parseFloat(m[1]);
+    const u = m[2].toUpperCase();
+    if (u.startsWith("T")) return v * 1024 ** 4;
+    if (u.startsWith("G")) return v * 1024 ** 3;
+    return v * 1024 ** 2;
+  }
+
+  function isRawDiscName(name) {
+    return /(?:\b(?:bdmv|iso|bdiso|dvdiso|disc\s*\d+)\b|蓝光\s*iso|蓝光原盘|原盘\s*(?:bdmv|diy|iso)|\[原盘|【原盘|\.iso\b)/i.test(
+      String(name || "")
+    );
+  }
+
+  function extractFeatureTags(name) {
+    const s = String(name || "");
+    const tags = [];
+    if (isRawDiscName(s)) {
+      tags.push({ text: "原盘镜像(需专业播放器)", cls: "warn" });
+    } else if (/\bremux\b/i.test(s)) {
+      tags.push({ text: "REMUX 无损", cls: "" });
+    }
+    if (/杜比视界|dolby\s*vision|\bdovi\b|\bdv\b/i.test(s)) {
+      tags.push({ text: "杜比视界", cls: "" });
+    } else if (/hdr10\+|hdr/i.test(s)) {
+      tags.push({ text: "HDR", cls: "" });
+    }
+    if (/atmos|全景声|truehd/i.test(s)) {
+      tags.push({ text: "全景声", cls: "" });
+    }
+    if (/中文字幕|中字|简繁|双语字幕|特效字幕/i.test(s)) {
+      tags.push({ text: "中文字幕", cls: "" });
+    }
+    if (/120\s*fps|120帧/i.test(s)) {
+      tags.push({ text: "120帧", cls: "" });
+    } else if (/60\s*fps|60帧/i.test(s)) {
+      tags.push({ text: "60帧", cls: "" });
+    }
+    return tags.slice(0, 4);
+  }
+
+  function normalizeForMatch(str) {
+    return String(str || "")
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, "");
+  }
+
+  function extractPrimaryTitlesForSort(item) {
+    let s = String(item?.title || item?.name || "").trim();
+    s = s.replace(/^\d{3,6}[\s._-]+(?=[A-Za-z\u4e00-\u9fff\[【])/, "");
+    s = s.replace(/[\[【][^\]】]*(?:字幕|音轨|国语|国英|双语|简繁|帧|高码|版本|杜比|HDR|原盘|BDMV|ISO|DIY|4ksj|cmct)[^\]】]*[\]】]/gi, " ");
+    if (/^[\[【][^\]】]+[\]】]/.test(s)) {
+      s = s.replace(/^[\[【]([^\]】]+)[\]】]/, "$1 ");
+    }
+    s = s.replace(/[\[【][^\]】]*[\]】]/g, " ");
+    s = s.replace(/[\[【][^\]】]*$/g, " ");
+    s = s.replace(/(?<=[\u4e00-\u9fff])(?:4k|2160p|1080p|720p|uhd)\b/gi, " ");
+    s = s.split(/\b(?:2160p|1080p|720p|UHD|ULTRAHD|Blu-?Ray|WEB-?DL|REMUX|HEVC|x264|x265)\b/i)[0];
+    s = s.replace(/[._]+/g, " ").replace(/\s+/g, " ").trim();
+    const out = [normalizeForMatch(s)];
+    if (/[\u4e00-\u9fff]/.test(s)) {
+      const m = s.match(/^(.*?[\u4e00-\u9fff\d季部篇）)】])\s+[A-Za-z]{2,}\b/);
+      if (m) {
+        out.push(normalizeForMatch(m[1]));
+      }
+    }
+    return out.filter(Boolean);
+  }
+
+  function computeRelevanceScore(item, query) {
+    const qNorm = normalizeForMatch(query);
+    if (!qNorm) return 0;
+    const qTokens = String(query || "")
+      .normalize("NFKC")
+      .toLowerCase()
+      .split(/\s+/)
+      .map((t) => normalizeForMatch(t))
+      .filter(Boolean);
+    const qNums = (qNorm.match(/\d+/g) || []).join(",");
+
+    const prims = extractPrimaryTitlesForSort(item);
+    const fullNorm = normalizeForMatch(`${item?.title || ""} ${item?.name || ""}`);
+
+    // 1) 主标题完全精确命中（例如搜 "沙丘 2"，主片名正是 "沙丘2"）
+    for (const p of prims) {
+      if (p === qNorm) return 100;
+    }
+
+    // 检查续集数字是否匹配（若搜索词带 "2"，不含 "2" / "parttwo" / "ii" 的前作或衍生剧必须降权）
+    const hasNumMatch = !qNums || prims.some((p) => (p.match(/\d+/g) || []).join(",") === qNums) || (qNums === "2" && /parttwo\b/i.test(fullNorm));
+
+    for (const p of prims) {
+      if (p.startsWith(qNorm) && hasNumMatch) return 88;
+    }
+    if (qTokens.length > 1 && qTokens.every((tk) => prims.some((p) => p.includes(tk))) && hasNumMatch) {
+      return 82;
+    }
+    if (fullNorm.includes(qNorm) && hasNumMatch) {
+      return 72;
+    }
+    if (qTokens.every((tk) => fullNorm.includes(tk))) {
+      return 45;
+    }
+    for (const p of prims) {
+      if (qNorm.startsWith(p) && p.length >= 2) return 25;
+    }
+    return 10;
+  }
+
+  function effectiveResolution(item) {
+    const r = Number(item?.resolution) || 0;
+    if (r > 0) return r;
+    const s = String(item?.name || "");
+    if (/\b(?:2160p|4k|uhd)\b/i.test(s)) return 2160;
+    if (/\b1080[pi]\b/i.test(s)) return 1080;
+    if (/\b720p\b/i.test(s)) return 720;
+    return 0;
+  }
+
+  function sortSearchItems(items, query) {
+    return [...items].sort((a, b) => {
+      // 1) 与搜索词的相关性最高优先（如搜《沙丘 2》时，《沙丘 2》100% 排在 1984/2021《沙丘》与《沙丘：预言》前面）
+      const relDiff = computeRelevanceScore(b, query) - computeRelevanceScore(a, query);
+      if (relDiff !== 0) return relDiff;
+
+      // 2) 单文件直播格式（MP4/MKV）优先于 80G~150G BDMV/ISO 分碟原盘镜像
+      const aRaw = isRawDiscName(a.name) ? 1 : 0;
+      const bRaw = isRawDiscName(b.name) ? 1 : 0;
+      if (aRaw !== bRaw) return aRaw - bRaw;
+
+      // 3) 分辨率 4K (2160p) > 1080p > 720p
+      const resDiff = effectiveResolution(b) - effectiveResolution(a);
+      if (resDiff !== 0) return resDiff;
+
+      // 4) 中文字幕 / 杜比视界加分
+      const aSub = /中文字幕|中字|简繁|双语|杜比视界|dovi/i.test(a.name || "") ? 1 : 0;
+      const bSub = /中文字幕|中字|简繁|双语|杜比视界|dovi/i.test(b.name || "") ? 1 : 0;
+      if (aSub !== bSub) return bSub - aSub;
+
+      // 5) 合理体积排序
+      return parseSizeBytes(b) - parseSizeBytes(a);
+    });
+  }
+
+  function extractMagnetHash(magnet) {
+    const s = String(magnet || "");
+    const mHex = s.match(/xt=urn:btih:([a-fA-F0-9]{40})\b/);
+    if (mHex) return mHex[1].toLowerCase();
+    const mB32 = s.match(/xt=urn:btih:([a-zA-Z2-7]{32})\b/);
+    if (mB32) {
+      const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+      let bits = "";
+      for (const ch of mB32[1].toUpperCase()) {
+        const idx = alphabet.indexOf(ch);
+        if (idx < 0) return "";
+        bits += idx.toString(2).padStart(5, "0");
+      }
+      let hex = "";
+      for (let i = 0; i + 4 <= 160; i += 4) {
+        hex += parseInt(bits.slice(i, i + 4), 2).toString(16);
+      }
+      return hex;
+    }
+    return "";
+  }
+
+  function formatRes(res) {
+    const n = Number(res) || 0;
+    if (n >= 2160) return "4K";
+    if (n >= 1080) return "1080P";
+    if (n >= 720) return "720P";
+    return "";
+  }
+
+  function formatRelativeTime(ts) {
+    if (!ts) return "尚未同步";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+    if (diff < 60) return "刚刚同步";
+    if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前同步`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前同步`;
+    return `${Math.floor(diff / 86400)} 天前同步`;
+  }
+
+  function doubanDisplayName(sub) {
+    if (!sub) return "";
+    const nick = String(sub.nickname || "").trim();
+    return nick || `@${sub.user_id}`;
+  }
+
+  function sanitizeUserErrorMessage(err, fallback = "操作失败，请稍后重试") {
+    const msg = String(err?.message || err || "").trim();
+    if (!msg) return fallback;
+    // 拦截浏览器剪贴板或原生 DOM 抛出的纯英文异常（如 NotAllowedError: Document is not focused）
+    if (/^[A-Za-z0-9_\s:.,'()-]+$/.test(msg) && /error|failed|focused|clipboard|network|abort|fetch/i.test(msg)) {
+      return fallback;
+    }
+    return msg;
+  }
+
+  async function api(path, options = {}) {
+    const init = {
+      method: options.method || "GET",
+      headers: { Accept: "application/json" },
+    };
+    if (options.signal) {
+      init.signal = options.signal;
+    }
+    if (options.body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(options.body);
+    }
+    const res = await fetch(path, init);
+    const text = await res.text();
+    let payload = null;
+    try {
+      payload = text ? JSON.parse(text) : null;
+    } catch {
+      payload = null;
+    }
+    if (!res.ok) {
+      const msg = (payload && payload.detail) || `请求失败（${res.status}）`;
+      throw new Error(msg);
+    }
+    return payload;
+  }
+
+  function execCopyFallback(str) {
+    const host = dialogEl && dialogEl.open ? dialogEl : document.body;
+    const prevActive = document.activeElement;
+    const ta = document.createElement("textarea");
+    ta.value = str;
+    ta.readOnly = true;
+    ta.setAttribute("aria-hidden", "true");
+    ta.className = "clipboard-helper";
+    host.appendChild(ta);
+    try {
+      ta.focus({ preventScroll: true });
+      ta.select();
+      ta.setSelectionRange(0, str.length);
+      return Boolean(document.execCommand("copy"));
+    } catch {
+      return false;
+    } finally {
+      ta.remove();
+      if (prevActive && typeof prevActive.focus === "function" && prevActive.isConnected) {
+        try {
+          prevActive.focus({ preventScroll: true });
+        } catch {
+          // 忽略焦点恢复异常
+        }
+      }
+    }
+  }
+
+  function flashCopiedButton(btn, restoreText = "") {
+    if (!btn || !btn.isConnected) return;
+    const prevTimer = copyFeedbackTimers.get(btn);
+    if (prevTimer) clearTimeout(prevTimer);
+    const baseLabel = restoreText || btn.dataset.origLabel || (btn.textContent.includes("复制") && !btn.textContent.includes("✓") ? btn.textContent.replace(/^点此|^已就绪\s*·\s*/, "") : "复制磁力");
+    btn.dataset.origLabel = baseLabel;
+    btn.classList.remove("is-ready-copy");
+    btn.classList.add("is-copied");
+    btn.textContent = "✓ 已复制";
+    const timer = setTimeout(() => {
+      if (btn.isConnected) {
+        btn.classList.remove("is-copied");
+        btn.textContent = btn.dataset.origLabel || "复制磁力";
+      }
+      copyFeedbackTimers.delete(btn);
+    }, 2000);
+    copyFeedbackTimers.set(btn, timer);
+  }
+
+  function markButtonReadyToCopy(btn, magnet) {
+    if (!btn || !btn.isConnected) return;
+    if (magnet) btn.dataset.magnet = magnet;
+    btn.disabled = false;
+    btn.classList.remove("is-copied");
+    btn.classList.add("is-ready-copy");
+    btn.textContent = "点此复制";
+  }
+
+  function copySyncNow(text, successMessage, triggerBtn = null) {
+    const str = String(text || "");
+    if (!str) {
+      showToast("没有可复制的内容");
+      return false;
+    }
+    if (execCopyFallback(str)) {
+      if (triggerBtn) flashCopiedButton(triggerBtn);
+      if (successMessage) showToast(successMessage);
+      return true;
+    }
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard
+        .writeText(str)
+        .then(() => {
+          if (triggerBtn) flashCopiedButton(triggerBtn);
+          if (successMessage) showToast(successMessage);
+        })
+        .catch(() => {
+          if (triggerBtn) {
+            markButtonReadyToCopy(triggerBtn, str);
+            showToast("磁力已就绪，再点一下即可复制");
+          } else {
+            showToast("请再点一下完成复制");
+          }
+        });
+      return true;
+    }
+    if (triggerBtn) {
+      markButtonReadyToCopy(triggerBtn, str);
+      showToast("磁力已就绪，再点一下即可复制");
+    } else {
+      showToast("复制未成功，请重试");
+    }
+    return false;
+  }
+
+  /* ---------- History 栈管理（支持手机左滑返回与 ‹ 返回列表，绝不误退网页） ---------- */
+
+  function pushOverlayHistory(targetDepth = 1) {
+    while (state.overlayDepth < targetDepth) {
+      state.overlayDepth += 1;
+      try {
+        history.pushState({ cueOverlayDepth: state.overlayDepth }, "");
+      } catch {
+        // 忽略受限环境异常
+      }
+    }
+  }
+
+  function popOverlayHistoryTo(targetDepth = 0) {
+    const diff = state.overlayDepth - targetDepth;
+    if (diff > 0) {
+      state.ignoringPopCount += diff;
+      state.overlayDepth = targetDepth;
+      try {
+        history.go(-diff);
+      } catch {
+        state.ignoringPopCount = Math.max(0, state.ignoringPopCount - diff);
+      }
+    }
+  }
+
+  window.addEventListener("popstate", () => {
+    if (state.ignoringPopCount > 0) {
+      state.ignoringPopCount -= 1;
+      return;
+    }
+    if (dialogEl.open) {
+      state.overlayDepth = Math.max(0, state.overlayDepth - 1);
+      closeDialog({ fromPopstate: true });
+      return;
+    }
+    if (state.drawerMode === "search" && state.returnToSheet) {
+      state.overlayDepth = Math.max(1, state.overlayDepth - 1);
+      restoreSheetFromSearch({ fromPopstate: true });
+      return;
+    }
+    if (state.drawerMode) {
+      state.overlayDepth = 0;
+      closeDrawer({ fromPopstate: true });
+    }
+  });
+
+  function syncOverlayBackdropState() {
+    const hasDrawer = Boolean(state.drawerMode);
+    const hasDialog = Boolean(dialogEl.open);
+    document.body.classList.toggle("has-overlay", hasDrawer || hasDialog);
+    document.body.classList.toggle("has-drawer", hasDrawer);
+    document.body.classList.toggle("has-dialog", hasDialog);
+  }
+
+  function showToast(message, actionLabel = "", actionFn = null, duration = 3400) {
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    toastText.textContent = message;
+    announcer.textContent = message;
+    if (actionLabel && typeof actionFn === "function") {
+      toastAction.textContent = actionLabel;
+      toastAction.hidden = false;
+      toastAction.onclick = () => {
+        hideToast();
+        actionFn();
+      };
+    } else {
+      toastAction.hidden = true;
+      toastAction.onclick = null;
+    }
+    toastClose.hidden = duration === 0;
+    toastEl.hidden = false;
+    requestAnimationFrame(() => toastEl.classList.add("show"));
+    if (duration > 0) {
+      state.toastTimer = setTimeout(hideToast, duration);
+    }
+  }
+
+  function hideToast() {
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    toastEl.classList.remove("show");
+    state.toastTimer = setTimeout(() => {
+      toastEl.hidden = true;
+    }, 250);
+  }
+
+  toastClose.addEventListener("click", hideToast);
+
+  function computeFingerprint(data) {
+    if (!data) return "";
+    const drive = data.drive
+      ? `${data.drive.id}:${data.drive.kind}:${data.drive.config?.root || ""}:${data.drive.name}`
+      : "";
+    const douban = data.douban
+      ? `${data.douban.id}:${data.douban.user_id}:${data.douban.nickname || ""}:${data.douban.enabled}:${data.douban.last_poll || 0}:${data.douban.message || ""}`
+      : "";
+    const tasks = (data.tasks || [])
+      .map((t) => `${t.id}:${t.status}:${Math.round(t.progress || 0)}:${t.message || ""}`)
+      .join("|");
+    const wl = (data.watchlist || [])
+      .map((w) => `${w.id}:${w.status}:${w.task_id || ""}:${w.best_magnet ? 1 : 0}`)
+      .join("|");
+    const srcs = (data.sources || []).map((s) => `${s.id}:${s.enabled}`).join(",");
+    return `${data.mode}|${data.has_source}|${data.setup_done}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
+  }
+
+  /* ---------- 数据源构建（4K 精选 & 我的片单） ---------- */
+
+  function matchLocalPoster(title) {
+    const s = String(title || "");
+    for (const item of LOCAL_POSTER_MATCHERS) {
+      if (item.re.test(s)) return item;
+    }
+    return null;
+  }
+
+  function taskMaps() {
+    const byId = new Map();
+    const byHash = new Map();
+    const byCleanTitle = new Map();
+    for (const t of state.data?.tasks || []) {
+      byId.set(t.id, t);
+      if (t.info_hash) byHash.set(t.info_hash, t);
+      const k = cleanMovieTitle(t.title).toLowerCase();
+      if (k && !byCleanTitle.has(k)) byCleanTitle.set(k, t);
+    }
+    return { byId, byHash, byCleanTitle };
+  }
+
+  function buildFeaturedDeck() {
+    const is115Mode = state.data?.mode === "115";
+    const { byCleanTitle } = taskMaps();
+    return FEATURED_FILMS.map((f) => {
+      const matchedTask = is115Mode ? byCleanTitle.get(cleanMovieTitle(f.title).toLowerCase()) : null;
+      let statusTone = "";
+      let metaText = `${f.year} · ${f.spec}`;
+      if (is115Mode && matchedTask?.status === "completed") {
+        statusTone = "ok";
+        metaText = `${f.year} · 已入库 115`;
+      } else if (
+        is115Mode &&
+        matchedTask &&
+        ["queued", "submitted", "downloading", "downloaded"].includes(matchedTask.status)
+      ) {
+        statusTone = "blue";
+        metaText = `${f.year} · 正在存 115`;
+      }
+      return {
+        key: f.key,
+        title: f.title,
+        searchQuery: f.searchQuery,
+        year: f.year,
+        metaText,
+        statusTone,
+        poster: f.poster,
+        paletteKey: f.paletteKey,
+      };
+    });
+  }
+
+  function buildMineDeck() {
+    const d = state.data;
+    if (!d) return [];
+    const is115Mode = d.mode === "115";
+    const items = [];
+    const seenTitles = new Set();
+    const wlByCleanTitle = new Map();
+
+    for (const w of d.watchlist || []) {
+      const ck = cleanMovieTitle(w.title).toLowerCase();
+      if (ck && !wlByCleanTitle.has(ck)) wlByCleanTitle.set(ck, w);
+    }
+
+    if (is115Mode) {
+      for (const t of d.tasks || []) {
+        if (t.status === "cancelled") continue;
+        const clean = cleanMovieTitle(t.title);
+        const ck = clean.toLowerCase();
+        seenTitles.add(ck);
+
+        const matchedWl = wlByCleanTitle.get(ck);
+        const localMatch = matchLocalPoster(t.title);
+        const poster =
+          matchedWl?.poster || localMatch?.poster || makeFallbackPoster(clean, t.year || matchedWl?.year);
+
+        let statusTone = "ok";
+        let statusMeta = "已入库 115";
+        if (t.status === "downloading") {
+          const pct = Math.round(t.progress || 0);
+          statusTone = "blue";
+          statusMeta = `正在入库 ${pct}%`;
+        } else if (["queued", "submitted", "downloaded"].includes(t.status)) {
+          statusTone = "blue";
+          statusMeta = "正在入库 115";
+        } else if (t.status === "failed") {
+          statusTone = "";
+          statusMeta = "入库失败";
+        } else if (t.status === "needs_review") {
+          statusTone = "";
+          statusMeta = "入库待核对";
+        }
+
+        const yr = t.year || matchedWl?.year;
+        items.push({
+          key: `task-${t.id}`,
+          taskId: t.id,
+          wlId: matchedWl?.id || "",
+          cleanKey: ck,
+          title: matchedWl?.title || clean,
+          searchQuery: clean,
+          year: yr,
+          metaText: yr ? `${yr} · ${statusMeta}` : statusMeta,
+          statusTone,
+          poster,
+          paletteKey: localMatch?.paletteKey || "",
+        });
+      }
+    }
+
+    const { byId } = taskMaps();
+    const subEnabled = Boolean(d.douban?.enabled);
+    for (const w of d.watchlist || []) {
+      const clean = cleanMovieTitle(w.title);
+      const ck = clean.toLowerCase();
+      if (seenTitles.has(ck)) continue;
+
+      const linkedTask = is115Mode && w.task_id ? byId.get(w.task_id) : null;
+      const localMatch = matchLocalPoster(w.title);
+      const poster = w.poster || localMatch?.poster || makeFallbackPoster(clean, w.year);
+
+      let statusTone = "";
+      let statusMeta = "既往想看";
+
+      if (is115Mode && linkedTask?.status === "completed") {
+        statusTone = "ok";
+        statusMeta = "已入库 115";
+      } else if (w.status === "ready_magnet" && w.best_magnet) {
+        const rTag = formatRes(w.best_resolution);
+        statusTone = "ok";
+        statusMeta = rTag ? `已出 ${rTag} 片源` : "已出高清片源";
+      } else if (w.status === "waiting" && subEnabled) {
+        statusTone = "blue";
+        statusMeta = "自动追更中";
+      } else if (!subEnabled) {
+        statusTone = "";
+        statusMeta = "豆瓣想看";
+      }
+
+      items.push({
+        key: `wl-${w.id}`,
+        wlId: w.id,
+        cleanKey: ck,
+        title: w.title,
+        searchQuery: clean,
+        year: w.year,
+        metaText: w.year ? `${w.year} · ${statusMeta}` : statusMeta,
+        statusTone,
+        poster,
+        paletteKey: localMatch?.paletteKey || "",
+      });
+    }
+
+    return items;
+  }
+
+  function activeDeckKey() {
+    return state.deck === "mine" ? "mine" : "featured";
+  }
+
+  function currentDeckItems() {
+    return activeDeckKey() === "mine" ? buildMineDeck() : buildFeaturedDeck();
+  }
+
+  function wrapIndex(idx, len) {
+    if (len <= 0) return 0;
+    return ((idx % len) + len) % len;
+  }
+
+  /* ---------- 顶栏与克制薄玻璃底栏状态 ---------- */
+
+  function renderTopbarAndDock() {
+    const d = state.data;
+    if (!d) return;
+
+    const isHome = state.view === "home";
+    document.body.classList.toggle("view-home", isHome);
+    document.body.classList.toggle("view-setup", !isHome);
+    dockWrap.hidden = !isHome;
+
+    if (state.view === "setup") {
+      modePill.hidden = true;
+    } else {
+      modePill.hidden = false;
+      modeDot.className = "status-dot";
+      if (d.mode === "115") {
+        if (d.has_115) {
+          modeDot.classList.add("ok");
+          const acct = d.drive?.config?.account || d.drive?.name || "115";
+          modeLabel.textContent = "115 自动入库";
+          modePill.title = `${acct} · 保存到 ${d.drive?.config?.root || "/Cue影音"}`;
+        } else {
+          modeDot.classList.add("warn");
+          modeLabel.textContent = "连接 115";
+          modePill.title = "点击扫码连接 115 网盘或切换纯复制磁力";
+        }
+      } else {
+        modeDot.classList.add("blue");
+        modeLabel.textContent = "纯复制磁力";
+        modePill.title = "当前为纯复制磁力模式 · 点击可连接 115 网盘";
+      }
+    }
+
+    const activeTasks = (d.tasks || []).filter((t) => t.status !== "completed" && t.status !== "cancelled");
+    if (activeTasks.length > 0 && d.mode === "115") {
+      tasksPill.hidden = false;
+      tasksPillLabel.textContent = `入库中 ${activeTasks.length}`;
+    } else {
+      tasksPill.hidden = true;
+    }
+
+    if (d.douban) {
+      const disp = doubanDisplayName(d.douban);
+      syncDoubanTopBtn.textContent = "同步豆瓣";
+      syncDoubanTopBtn.title = `${disp} (@${d.douban.user_id}) · ${formatRelativeTime(d.douban.last_poll)}`;
+    } else {
+      syncDoubanTopBtn.textContent = "绑定豆瓣";
+      syncDoubanTopBtn.title = "绑定豆瓣账号自动追想看新片";
+    }
+
+    const mineTotal = buildMineDeck().length;
+    if (mineTotal > 0) {
+      mineCountEl.hidden = false;
+      mineCountEl.textContent = String(mineTotal);
+    } else {
+      mineCountEl.hidden = true;
+    }
+
+    if (openSheetLabel && openSheetBtn) {
+      if (d.mode === "115") {
+        openSheetLabel.textContent = "列表 / 任务";
+        openSheetBtn.title = "查看豆瓣想看列表与 115 入库任务";
+      } else {
+        openSheetLabel.textContent = "列表";
+        openSheetBtn.title = "查看想看片单列表";
+      }
+    }
+
+    const isFeatured = activeDeckKey() === "featured";
+    tabFeatured.classList.toggle("active", isFeatured);
+    tabFeatured.setAttribute("aria-selected", String(isFeatured));
+    tabMine.classList.toggle("active", !isFeatured);
+    tabMine.setAttribute("aria-selected", String(!isFeatured));
+  }
+
+  function computeHeroSubtitle() {
+    const d = state.data;
+    if (!d) return "";
+    if (activeDeckKey() === "mine") {
+      const wl = d.watchlist || [];
+      const wlCount = wl.length;
+      if (d.mode === "115") {
+        const completedCount = (d.tasks || []).filter((t) => t.status === "completed").length;
+        if (d.douban) {
+          return `${doubanDisplayName(d.douban)} 的豆瓣想看 ${wlCount} 部 · 已入 115 网盘 ${completedCount} 部`;
+        }
+        if (completedCount > 0) {
+          return `我的片库 · 已入 115 网盘 ${completedCount} 部`;
+        }
+        return "绑定豆瓣或存入影片后，你的私人海报墙会自动呈现在这里";
+      }
+      // 纯复制磁力模式：绝不显示任何 "115 网盘 0 部" 字样
+      if (d.douban) {
+        const readyCount = wl.filter((w) => w.status === "ready_magnet" && w.best_magnet).length;
+        const waitingCount = wl.filter((w) => w.status === "waiting").length;
+        const suffix =
+          readyCount > 0
+            ? ` · 已出高清磁力 ${readyCount} 部`
+            : waitingCount > 0
+              ? ` · 自动追更 ${waitingCount} 部`
+              : "";
+        return `${doubanDisplayName(d.douban)} 的豆瓣想看 ${wlCount} 部${suffix}`;
+      }
+      return "绑定豆瓣账号后，你在豆瓣点「想看」的电影会自动呈现在这里";
+    }
+    if (d.mode === "115") {
+      return d.has_115
+        ? "在豆瓣点一下「想看」，自动收 4K / 1080P 高清片存入 115 网盘"
+        : "点海报即刻搜 4K 高清片；连接 115 后可全自动离线入库";
+    }
+    return "点任意海报即刻搜 4K / 1080P 高清片源，一键复制磁力链";
+  }
+
+  /* ---------- 120Hz 连续浮点弹簧 + 三段式出场编舞引擎 ---------- */
+
+  function createVirtualCardEl(vIdx, item) {
+    const el = document.createElement("article");
+    el.className = "cf-card";
+    el.dataset.vidx = String(vIdx);
+    el.dataset.key = item.key;
+    el.setAttribute("role", "button");
+    el.setAttribute("aria-label", `${item.title}，${item.metaText}`);
+
+    const charLen = Array.from(String(item.title || "")).length;
+    const sizeClass = charLen > 12 ? "is-long" : charLen > 8 ? "is-mid" : "";
+    const dotHtml =
+      item.statusTone === "ok"
+        ? `<span class="cf-inline-dot" aria-hidden="true"></span>`
+        : item.statusTone === "blue"
+          ? `<span class="cf-inline-dot blue" aria-hidden="true"></span>`
+          : "";
+
+    el.innerHTML = `
+      <img class="cf-poster" src="${esc(item.poster)}" alt="${esc(item.title)}" decoding="async" />
+      <div class="cf-scrim" aria-hidden="true"></div>
+      <div class="cf-overlay-text">
+        <h2 class="cf-card-title ${sizeClass}">${esc(item.title)}</h2>
+        <div class="cf-card-meta num">${dotHtml}<span class="cf-meta-span">${esc(item.metaText)}</span></div>
+      </div>
+      <div class="cf-shade" aria-hidden="true"></div>
+    `;
+
+    const img = $(".cf-poster", el);
+    img.addEventListener("error", () => {
+      const fb = makeFallbackPoster(item.title, item.year);
+      if (img.src !== fb) img.src = fb;
+    });
+
+    return {
+      el,
+      img,
+      scrim: $(".cf-scrim", el),
+      text: $(".cf-overlay-text", el),
+      titleEl: $(".cf-card-title", el),
+      metaEl: $(".cf-card-meta", el),
+      shade: $(".cf-shade", el),
+      itemKey: item.key,
+    };
+  }
+
+  function patchVirtualCardContent(entry, item) {
+    if (entry.itemKey !== item.key) {
+      entry.itemKey = item.key;
+      entry.el.dataset.key = item.key;
+      entry.img.src = item.poster;
+      entry.img.alt = item.title;
+    }
+    entry.el.setAttribute("aria-label", `${item.title}，${item.metaText}`);
+    const charLen = Array.from(String(item.title || "")).length;
+    const sizeClass = charLen > 12 ? "is-long" : charLen > 8 ? "is-mid" : "";
+    entry.titleEl.className = `cf-card-title ${sizeClass}`.trim();
+    if (entry.titleEl.textContent !== item.title) {
+      entry.titleEl.textContent = item.title;
+    }
+    const dotHtml =
+      item.statusTone === "ok"
+        ? `<span class="cf-inline-dot" aria-hidden="true"></span>`
+        : item.statusTone === "blue"
+          ? `<span class="cf-inline-dot blue" aria-hidden="true"></span>`
+          : "";
+    entry.metaEl.innerHTML = `${dotHtml}<span class="cf-meta-span">${esc(item.metaText)}</span>`;
+  }
+
+  function applyAmbientForItem(item, imgEl, immediate = false) {
+    if (!item) return;
+    const dur = immediate ? 0 : 1100;
+    if (item.paletteKey && PALETTES[item.paletteKey]) {
+      AmbientField.transitionTo(PALETTES[item.paletteKey], dur);
+      return;
+    }
+    if (state.paletteCache.has(item.poster)) {
+      AmbientField.transitionTo(state.paletteCache.get(item.poster), dur);
+      return;
+    }
+    if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
+      const pal = samplePaletteFromImage(imgEl, item.poster);
+      AmbientField.transitionTo(pal, dur);
+    } else if (imgEl) {
+      imgEl.addEventListener(
+        "load",
+        () => {
+          if (state.phys.activeCenterKey === item.key) {
+            const pal = samplePaletteFromImage(imgEl, item.poster);
+            AmbientField.transitionTo(pal, 1100);
+          }
+        },
+        { once: true }
       );
     }
-    state.lib = { data, drive };
-    const isRoot = !data.parent;
-    if (isRoot) {
-      state.libraryCount = data.items.length;
-      state.libraryCountAt = Date.now();
+  }
+
+  function evaluateChoreography(now) {
+    const p = state.phys;
+    if (p.choreoMode === "done") {
+      p.rise = 1;
+      p.spread = 1;
+      p.depth3d = 1;
+      return false;
     }
-    const current = data.path.slice(data.root.length).split("/").filter(Boolean);
-    const curName = current[current.length - 1] || "";
-    const title = isRoot ? "片库" : esc(parseRelease(curName).title);
-    const desc = isRoot ? `${esc(drive.name)} · ${data.items.length} 项` : `${data.items.length} 项`;
-    let crumbs = "";
-    if (!isRoot) {
-      const parts = current.map((name, i) => ({ name, path: data.root.replace(/\/$/, "") + "/" + current.slice(0, i + 1).join("/") }));
-      const nice = (name) => esc(parseRelease(name).title);
-      const link = (p) => `<a class="text-button" href="#${esc(libraryHash(p.path, drive.id))}" title="${esc(p.name)}">${nice(p.name)}</a>`;
-      const sep = '<span class="sep" aria-hidden="true">›</span>';
-      let middle = parts.slice(0, -1).map(link);
-      if (parts.length > 4 && !state.crumbsOpen) middle = [link(parts[0]), '<button class="text-button" data-action="open-crumbs" aria-label="显示完整路径">…</button>', ...parts.slice(-3, -1).map(link)];
-      const rootLink = `<a class="text-button" href="#${esc(libraryHash("", drive.id))}">片库</a>`;
-      const parentName = parts.length > 1 ? parts[parts.length - 2].name : "片库";
-      const cur = `<strong title="${esc(curName)}">${nice(curName)}</strong>`;
-      crumbs = `<nav class="crumbs wrap" aria-label="文件夹路径"><div class="crumbs-full">${[rootLink, ...middle, cur].join(sep)}</div><div class="crumbs-short"><a class="text-button" href="#${esc(libraryHash(data.parent === data.root ? "" : data.parent, drive.id))}">‹ ${parts.length > 1 ? nice(parentName) : "片库"}</a>${sep}${cur}</div></nav>`;
+
+    const elapsed = Math.max(0, now - p.choreoStart);
+
+    if (p.choreoMode === "intro") {
+      const tRise = clamp(elapsed / 430, 0, 1);
+      const tSpread = clamp((elapsed - 610) / 770, 0, 1);
+      const t3d = clamp((elapsed - 720) / 860, 0, 1);
+
+      p.rise = easeRiseOut(tRise);
+      p.spread = easeSlowFastSlow(tSpread);
+      p.depth3d = easeSlowFastSlow(t3d);
+
+      if (elapsed >= 1590) {
+        p.choreoMode = "done";
+        p.rise = 1;
+        p.spread = 1;
+        p.depth3d = 1;
+        return false;
+      }
+      return true;
     }
-    const filter = data.items.length > 20 ? `<div class="filter-box lib-filter"><input id="lib-filter" type="search" placeholder="筛选片名" aria-label="筛选片名" value="${esc(state.libText)}" autocomplete="off"></div>` : "";
-    const body = data.items.length ? `${filter}<div id="lib-list">${libListHTML()}</div>` : empty("这个文件夹是空的");
-    return head(title, desc, actions) + crumbs + `<div class="wrap">${body}</div>`;
-  },
 
-  async connections() {
-    // 订阅只用于一行概况，读取失败时照常显示连接
-    const subs = await api("/subscriptions").catch(() => null);
-    if (subs) state.subs = subs;
-    const cards = state.connections.map(connectionCard).join("");
-    const sub = subs?.[0];
-    const subLine = !subs ? "暂时读不到" : sub ? `${esc(sub.name)} · ${!sub.enabled ? "已暂停同步" : sub.auto_download ? "自动下载" : "不自动下载"}` : "还没有订阅";
-    const douban = `<div class="douban-line"><span>豆瓣片单：${subLine}</span><a class="text-button" href="#subscriptions">管理 ›</a></div>`;
-    const rules = [
-      ["01", "片名和年份都对上才下载", "优先选可直接播放的文件，再按清晰度挑；对不上的影片留在片单里等待。"],
-      ["02", "每部影片一个文件夹", "按片名和资源编号建文件夹，不动已有文件，不自动删除任何文件。"],
-      ["03", "定时补找，不重复下载", "豆瓣每 10 分钟同步一次，没找到资源的影片每 6 小时再找一次；同一个资源不会重复存入同一个 115。"],
-    ];
-    return (
-      head("设置", "管理搜索服务和 115 连接。", '<button class="primary small-button" data-action="connection">添加连接</button>') +
-      `<div class="wrap">${cards ? `<div class="connection-grid">${cards}</div>` : ""}<p class="hint">115 在你自己的 CD2 里登录，这里只填 CD2 的地址和令牌。第一次下载前，请在 CD2 里建好入库目录，并允许读取、新建文件夹和离线下载。</p>${douban}<section class="rules"><h2>自动下载规则</h2><div class="panel">${rules
-        .map(([n, t, d]) => `<div class="step"><span class="step-num">${n}</span><div><strong>${t}</strong><p>${d}</p></div></div>`)
-        .join("")}</div></section></div>`
-    );
-  },
+    if (p.choreoMode === "switch") {
+      const tRise = clamp(elapsed / 320, 0, 1);
+      const tSpread = clamp(elapsed / 680, 0, 1);
+      const t3d = clamp((elapsed - 75) / 705, 0, 1);
 
-  async setup() {
-    const subs = await api("/subscriptions").catch(() => null);
-    if (subs) state.subs = subs;
-    const src = sources();
-    const drv = drives();
-    const stateOf = (list) => {
-      if (!list.length) return { text: "未连接", cls: "warning" };
-      const r = state.testResults[list[0].id];
-      if (!r) return { text: "已连接，未测试", cls: "muted" };
-      return r.ok ? { text: "连接正常", cls: "muted" } : { text: "连接失败", cls: "danger" };
-    };
-    const testActions = (list) => {
-      const c = list[0];
-      const r = state.testResults[c.id];
-      if (!r) return `<button class="button small-button test-button" data-test="${esc(c.id)}" aria-label="测试连接：${esc(c.name)}">测试连接</button>`;
-      return `<p class="test-line ${r.ok ? "" : "fail"}">${r.ok ? "连接正常" : "连接失败"} · ${r.time}</p><button class="button small-button test-button" data-test="${esc(c.id)}" aria-label="重新测试：${esc(c.name)}">重新测试</button>${r.ok ? "" : `<button class="text-button" data-edit="${esc(c.id)}" aria-label="修改：${esc(c.name)}">修改</button>`}`;
-    };
-    const card = (n, title, desc, st, actions) =>
-      `<article class="card setup-card"><div class="card-head"><span class="service-icon">${n}</span><h3>${title}</h3></div><p class="card-status">${badge(st.cls === "danger" ? "failed" : st.cls === "warning" ? "needs_review" : "completed", st.text)}</p><p class="card-desc">${desc}</p><div class="card-actions">${actions}</div></article>`;
-    const s1 = stateOf(src);
-    const s2 = stateOf(drv);
-    const s3 = !subs ? { text: "暂时读不到", cls: "muted" } : subs.length ? { text: "已添加", cls: "muted" } : { text: "未连接", cls: "warning" };
-    const allDone = src.length && drv.length && subs?.length;
-    return (
-      head("开始使用", "连好搜索服务和 115 就能找片和下载，豆瓣片单可以稍后再加。") +
-      `<div class="wrap">${allDone ? `<div class="done-line"><span>设置完成，可以开始找片了。</span><a class="primary small-button" href="#search">去找片</a></div>` : ""}<div class="setup-grid">${card(
-        1,
-        "连接搜索服务",
-        "导入服务提供者发给你的授权文件，或手动填写自己的资源目录。",
-        s1,
-        src.length ? testActions(src) + '<button class="text-button" data-action="gateway-import">导入检索授权</button>' : '<button class="primary small-button" data-action="gateway-import">导入检索授权</button><button class="text-button" data-action="connection">手动填写</button>',
-      )}${card(2, "连接你的 115", "先在 CD2 里登录 115，再在这里填 CD2 的地址、令牌和入库目录。", s2, drv.length ? testActions(drv) : '<button class="primary small-button" data-action="setup-drive">连接 115</button>')}${card(
-        3,
-        "订阅豆瓣片单",
-        "可选。填豆瓣用户 ID，之后在豆瓣标记想看的影片会自动找资源。不需要豆瓣密码。",
-        s3,
-        subs?.length ? `<span class="card-note">${esc(subs[0].name)}</span><a class="text-button" href="#subscriptions">管理 ›</a>` : subs ? '<button class="primary small-button" data-action="subscription">添加豆瓣片单</button>' : '<a class="text-button" href="#subscriptions">管理 ›</a>',
-      )}</div>${allDone ? "" : '<div class="setup-foot"><a class="primary" href="#search">去找片</a><button class="text-button" data-action="import">导入种子</button></div>'}</div>`
-    );
-  },
-};
+      p.rise = 0.8 + 0.2 * easeRiseOut(tRise);
+      p.spread = 0.08 + 0.92 * easeSlowFastSlow(tSpread);
+      p.depth3d = easeSlowFastSlow(t3d);
 
-const afterRender = {
-  keepScroll: false,
-  search() {
-    const q = state.params.get("q");
-    if (q) {
-      const year = state.params.get("year");
-      const yearNum = year ? Number(year) : null;
-      if (!(state.query === q && state.queryYear === yearNum && (state.searched || state.searching))) {
-        if (!sources().length) {
-          state.searched = false;
-          searchNote('还没有连接搜索服务。<a class="text-button" href="#setup">去连接</a>');
-        } else
-          runSearch(q, yearNum);
+      if (elapsed >= 790) {
+        p.choreoMode = "done";
+        p.rise = 1;
+        p.spread = 1;
+        p.depth3d = 1;
+        return false;
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  function renderStageFrame() {
+    const track = $("#cf-track");
+    if (!track) return;
+    const items = currentDeckItems();
+    const len = items.length;
+    if (!len) return;
+
+    const p = state.phys;
+    // len >= 8 才开启循环，且循环窗口收紧在 ±3（共 7 张可见卡 < 8），物理级杜绝同一部电影在舞台左右两端同时出现克隆穿帮
+    const circular = len >= 8;
+
+    let renderPos = p.pos;
+    if (!circular) {
+      if (renderPos < 0) {
+        renderPos = -Math.log1p(-renderPos * 2.2) / 2.6;
+      } else if (renderPos > len - 1) {
+        const over = renderPos - (len - 1);
+        renderPos = len - 1 + Math.log1p(over * 2.2) / 2.6;
       }
     }
-  },
-  subscriptions(changed) {
-    if (!changed) return;
-    const y = storage.get("sessionStorage", "we.subsScroll");
-    if (y !== null) {
-      storage.set("sessionStorage", "we.subsScroll", null);
-      afterRender.keepScroll = true;
-      requestAnimationFrame(() => window.scrollTo(0, Number(y) || 0));
-    }
-  },
-  library(changed) {
-    if (!changed || !state.lib) return;
-    const { data } = state.lib;
-    if (data.parent) {
-      const name = data.path.split("/").filter(Boolean).pop();
-      announce(`已打开 ${parseRelease(name).title}，${data.items.length} 项`);
-    }
-  },
-};
 
-/* 片库数量缓存 10 分钟，回首页不每次都去读 115 目录；打开片库根目录时也会更新 */
-const LIB_COUNT_TTL = 10 * 60 * 1000;
-async function refreshLibraryCount() {
-  const d = drives()[0];
-  if (!d || refreshLibraryCount.busy) return;
-  if (state.libraryCount !== null && Date.now() - state.libraryCountAt < LIB_COUNT_TTL) return;
-  refreshLibraryCount.busy = true;
-  try {
-    const data = await api("/library/browse?connection_id=" + enc(d.id) + "&path=");
-    state.libraryCount = data.items.length;
-    state.libraryCountAt = Date.now();
-    const el = $("#library-count");
-    const text = `片库 ${data.items.length} 项`;
-    if (el && el.textContent !== text) el.textContent = text;
-  } catch {
-    const el = $("#library-count");
-    if (el && state.libraryCount === null) el.textContent = "打开片库";
-  } finally {
-    refreshLibraryCount.busy = false;
+    const centerRound = Math.round(renderPos);
+    const wingSpan = circular ? 3 : 4;
+    const minV = circular ? centerRound - wingSpan : Math.max(0, centerRound - wingSpan);
+    const maxV = circular ? centerRound + wingSpan : Math.min(len - 1, centerRound + wingSpan);
+
+    for (const [vIdx, entry] of p.mountedByVIdx.entries()) {
+      if (vIdx < minV || vIdx > maxV) {
+        if (entry.img && !entry.img.complete) {
+          entry.img.removeAttribute("src");
+        }
+        entry.el.remove();
+        p.mountedByVIdx.delete(vIdx);
+      }
+    }
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let centerGap = 156;
+    let wingStep = 112;
+    if (vh <= 560) {
+      centerGap = 78;
+      wingStep = 52;
+    } else if (vw <= 520) {
+      centerGap = 90;
+      wingStep = 64;
+    } else if (vw <= 860) {
+      centerGap = 122;
+      wingStep = 86;
+    } else if (vw <= 1160) {
+      centerGap = 138;
+      wingStep = 98;
+    }
+
+    const { rise, spread, depth3d } = p;
+    const sideReveal = clamp(spread / 0.2, 0, 1);
+
+    let centerEntry = null;
+    let centerItem = null;
+    const nearestIdx = circular ? wrapIndex(centerRound, len) : clamp(centerRound, 0, len - 1);
+
+    for (let vIdx = minV; vIdx <= maxV; vIdx++) {
+      const realIdx = circular ? wrapIndex(vIdx, len) : vIdx;
+      const item = items[realIdx];
+      let entry = p.mountedByVIdx.get(vIdx);
+      if (!entry) {
+        entry = createVirtualCardEl(vIdx, item);
+        track.appendChild(entry.el);
+        p.mountedByVIdx.set(vIdx, entry);
+      } else {
+        patchVirtualCardContent(entry, item);
+      }
+
+      const d = vIdx - renderPos;
+      const ad = Math.abs(d);
+
+      const fullX = Math.tanh(d * 1.62) * centerGap + d * wingStep;
+      const fullZ = (1 / (1 + d * d * 2.15)) * 86 - ad * 44;
+      const fullRy = -Math.tanh(d * 1.45) * 26.5;
+      const fullScale = 0.64 + 0.36 / (1 + d * d * 0.46);
+      const flatScale = 0.85 + 0.15 / (1 + d * d * 0.35);
+
+      const x = fullX * spread;
+      const y = (1 - rise) * 140 + (1 - 1 / (1 + d * d * 0.8)) * 5 * depth3d;
+      const z = fullZ * depth3d;
+      const ry = fullRy * depth3d;
+      const s = (flatScale + (fullScale - flatScale) * depth3d) * (0.91 + 0.09 * rise);
+
+      const distAlpha =
+        ad <= 2.2
+          ? 1 - ad * 0.13
+          : Math.max(0, (1 - 2.2 * 0.13) * (1 - (ad - 2.2) / 0.92));
+
+      const heroWeight = clamp(1 - (ad - 0.15) / 0.45, 0, 1);
+      const choreoAlpha = heroWeight * clamp(rise * 1.35, 0, 1) + (1 - heroWeight) * sideReveal;
+      const alpha = clamp(distAlpha * choreoAlpha, 0, 1);
+
+      const textAlpha = clamp((1 - Math.pow(ad / 0.54, 1.55)) * clamp(rise * 1.2, 0, 1), 0, 1);
+      const scrimAlpha = (0.22 + 0.78 * textAlpha) * clamp(rise * 1.2, 0, 1);
+      const shadeAlpha = Math.min(0.42, ad * 0.135) * depth3d;
+
+      entry.el.style.transform = `translate3d(calc(-50% + ${x.toFixed(2)}px), calc(-50% + ${y.toFixed(2)}px), ${z.toFixed(2)}px) rotateY(${ry.toFixed(2)}deg) scale(${s.toFixed(4)})`;
+      entry.el.style.opacity = alpha.toFixed(3);
+      entry.el.style.zIndex = String(Math.round(100 - ad * 20));
+      entry.el.style.pointerEvents = alpha < 0.06 ? "none" : "auto";
+      entry.el.classList.toggle("is-center", ad < 0.36);
+
+      entry.text.style.opacity = textAlpha.toFixed(3);
+      entry.text.style.transform = `translate3d(0, ${((1 - textAlpha) * 6).toFixed(2)}px, 0)`;
+      entry.scrim.style.opacity = scrimAlpha.toFixed(3);
+      entry.shade.style.opacity = shadeAlpha.toFixed(3);
+
+      if (vIdx === centerRound) {
+        centerEntry = entry;
+        centerItem = item;
+      }
+    }
+
+    if (centerItem && (p.activeCenterKey !== centerItem.key || p.activeCenterIdx !== nearestIdx)) {
+      const firstInit = p.activeCenterIdx === -1;
+      p.activeCenterIdx = nearestIdx;
+      p.activeCenterKey = centerItem.key;
+      state.savedPosByDeck[activeDeckKey()] = nearestIdx;
+
+      const whisperEl = $("#stage-whisper");
+      if (whisperEl) {
+        whisperEl.textContent = `点击中心海报搜 4K 片源  ·  ${nearestIdx + 1} / ${len}`;
+      }
+      applyAmbientForItem(centerItem, centerEntry?.img, firstInit);
+    }
   }
-}
 
-/* ---------- 下载 ---------- */
+  function stepPhysicsFrame(now) {
+    const p = state.phys;
+    const rawDt = p.lastTs ? (now - p.lastTs) / 1000 : 1 / 60;
+    p.lastTs = now;
+    const dt = Math.min(Math.max(rawDt, 0.001), 0.032);
 
-function taskNote(t) {
-  if (t.status === "failed" && /准备目录失败/.test(t.message || "")) return "没能在 115 里创建保存目录，请检查 CD2 连接和目录权限";
-  return STATUS_NOTE[t.status] || t.message || "";
-}
-function taskRow(t) {
-  const name = esc(normalizeTitle(t.title));
-  let actions = "";
-  if (t.status === "queued") actions = `<button class="button small-button" data-cancel="${esc(t.id)}" aria-label="取消：${name}">取消</button>`;
-  else if (t.status === "failed") actions = `<button class="button small-button" data-retry="${esc(t.id)}" aria-label="重试：${name}">重试</button>`;
-  else if (t.status === "needs_review") actions = `<button class="button small-button" data-retry="${esc(t.id)}" aria-label="核对后重试：${name}">核对后重试</button>`;
-  else if (t.status === "cancelled") actions = `<button class="button small-button" data-undo="${esc(t.id)}" aria-label="重新加入：${name}">重新加入</button>`;
-  else if (t.status === "completed" && t.folder)
-    actions = `<a class="text-button" href="#${esc(libraryHash(t.folder, t.downloader_id))}" aria-label="在片库中查看：${name}">在片库中查看</a>`;
-  const pct = Math.round(Number(t.progress) || 0);
-  const progress =
-    t.status === "downloading"
-      ? `<span class="progress-track"><progress max="100" value="${pct}" aria-label="下载进度 ${pct}%"></progress><span class="pct">${pct}%</span></span>`
+    const choreoRunning = evaluateChoreography(now);
+
+    const stiffness = p.isDragging ? 620 : 168;
+    const damping = p.isDragging ? 48 : 26.2;
+
+    const half = dt * 0.5;
+    for (let s = 0; s < 2; s++) {
+      const force = (p.target - p.pos) * stiffness - p.vel * damping;
+      p.vel += force * half;
+      p.pos += p.vel * half;
+    }
+
+    const settled = !p.isDragging && Math.abs(p.target - p.pos) < 0.0004 && Math.abs(p.vel) < 0.001;
+    if (settled) {
+      p.pos = p.target;
+      p.vel = 0;
+    }
+
+    renderStageFrame();
+
+    if (!settled || choreoRunning) {
+      p.rafId = requestAnimationFrame(stepPhysicsFrame);
+    } else {
+      p.rafId = 0;
+      p.lastTs = 0;
+      prefetchSettledNeighbors();
+    }
+  }
+
+  function prefetchSettledNeighbors() {
+    const items = currentDeckItems();
+    const len = items.length;
+    if (len <= 8) return;
+    const circular = len >= 8;
+    const centerRound = Math.round(state.phys.pos);
+    for (const offset of [-5, -4, 4, 5]) {
+      const vIdx = centerRound + offset;
+      if (!circular && (vIdx < 0 || vIdx >= len)) continue;
+      const realIdx = circular ? wrapIndex(vIdx, len) : vIdx;
+      const poster = items[realIdx]?.poster;
+      if (!poster || poster.startsWith("data:") || state.prefetchedPosters.has(poster)) continue;
+      if (state.prefetchedPosters.size >= 48) {
+        const oldest = state.prefetchedPosters.values().next().value;
+        state.prefetchedPosters.delete(oldest);
+      }
+      state.prefetchedPosters.add(poster);
+      const img = new Image();
+      img.decoding = "async";
+      img.src = poster;
+    }
+  }
+
+  function wakePhysics() {
+    const p = state.phys;
+    if (!p.rafId && state.view === "home" && currentDeckItems().length > 0) {
+      p.lastTs = 0;
+      p.rafId = requestAnimationFrame(stepPhysicsFrame);
+    }
+  }
+
+  function clampTargetIfNonCircular(t) {
+    const items = currentDeckItems();
+    if (items.length > 0 && items.length < 8) {
+      return clamp(t, 0, items.length - 1);
+    }
+    return t;
+  }
+
+  function clearMountedStageCards() {
+    const p = state.phys;
+    for (const entry of p.mountedByVIdx.values()) {
+      if (entry.img && !entry.img.complete) {
+        entry.img.removeAttribute("src");
+      }
+      entry.el.remove();
+    }
+    p.mountedByVIdx.clear();
+  }
+
+  function startChoreography(mode, initialIndex) {
+    const p = state.phys;
+    if (p.wheelSnapTimer) {
+      clearTimeout(p.wheelSnapTimer);
+      p.wheelSnapTimer = null;
+    }
+    clearMountedStageCards();
+    p.pos = initialIndex;
+    p.target = initialIndex;
+    p.vel = 0;
+    p.activeCenterIdx = -1;
+    p.activeCenterKey = "";
+    p.choreoMode = mode;
+    p.choreoStart = performance.now();
+
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      p.choreoMode = "done";
+      p.rise = 1;
+      p.spread = 1;
+      p.depth3d = 1;
+    } else {
+      evaluateChoreography(p.choreoStart);
+    }
+    renderStageFrame();
+    wakePhysics();
+  }
+
+  function nudgeTargetBy(deltaCards) {
+    const p = state.phys;
+    const base = Math.round(p.target);
+    p.target = clampTargetIfNonCircular(base + deltaCards);
+    wakePhysics();
+  }
+
+  /* ---------- 主舞台视图与手势绑定 ---------- */
+
+  function syncMineDefaultIndexIfNeeded() {
+    const mineLen = buildMineDeck().length;
+    if (!state.mineInitialized || (state.lastMineLen <= 0 && mineLen > 0) || (state.lastMineLen < 8 && mineLen !== state.lastMineLen)) {
+      state.savedPosByDeck.mine = defaultDeckIndex(mineLen);
+      state.mineInitialized = true;
+    }
+    state.lastMineLen = mineLen;
+  }
+
+  function renderMineEmptyStageHtml() {
+    const d = state.data;
+    const hasDouban = Boolean(d?.douban);
+    if (hasDouban) {
+      return `
+        <div class="mine-empty-stage">
+          <h2 class="mine-empty-title">豆瓣想看片单暂无公开影片</h2>
+          <p class="mine-empty-desc">在豆瓣把想看的电影标记为「想看」，点右上角同步豆瓣即可自动出现在舞台上。</p>
+          <div class="mine-empty-actions">
+            <button type="button" class="primary btn-sm" data-action="top-douban">立即同步豆瓣</button>
+            <button type="button" class="ghost btn-sm" data-action="switch-deck" data-deck="featured">浏览 4K 精选</button>
+          </div>
+        </div>
+      `;
+    }
+    return `
+      <div class="mine-empty-stage">
+        <h2 class="mine-empty-title">还没有绑定你的豆瓣想看</h2>
+        <p class="mine-empty-desc">粘贴豆瓣个人主页链接或 ID，以后在手机豆瓣点一下「想看」，自动帮你盯紧 4K 高清片源。</p>
+        <div class="mine-empty-actions">
+          <button type="button" class="primary btn-sm" data-action="open-settings-douban">绑定豆瓣账号</button>
+          <button type="button" class="ghost btn-sm" data-action="switch-deck" data-deck="featured">返回 4K 精选</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderHomeView({ animate = true, choreo = "intro" } = {}) {
+    const d = state.data;
+    if (!d) return;
+
+    syncMineDefaultIndexIfNeeded();
+
+    const hasSources = Boolean(d.has_source || (d.sources || []).length > 0);
+    const noticeHtml = !hasSources
+      ? `<button type="button" class="hero-notice-btn" data-action="open-settings-advanced">尚未配置片源接口 · 点击接入 ›</button>`
       : "";
-  const handed = ["submitted", "downloading", "downloaded"].includes(t.status) ? `<p class="meta">已交给 CD2 处理，如需停止请在 CD2 中操作。</p>` : "";
-  return `<article class="result task" data-key="${esc(t.id)}"><div class="result-main"><h3 title="${esc(t.title)}">${name}</h3>${["completed", "cancelled"].includes(t.status) ? "" : `<p class="note">${esc(taskNote(t))}</p>`}<p class="meta">${stamp(t.created)} 加入${t.folder ? ` · 保存在 ${esc(t.folder)}` : ""}</p>${handed}</div><div class="result-actions task-actions">${badge(t.status)}${progress}${actions}</div></article>`;
-}
 
-function applyTasks(tasks) {
-  const prev = state.tasks;
-  state.tasks = tasks;
-  if (prev) {
-    const old = new Map(prev.map((t) => [t.id, t.status]));
-    for (const t of tasks) {
-      const was = old.get(t.id);
-      if (!was || was === t.status) continue;
-      if (t.status === "completed") announce(`${t.title} 已入库`);
-      else if (t.status === "failed") announce(`${t.title} 下载失败`);
+    const deckKey = activeDeckKey();
+    const items = currentDeckItems();
+    const isEmptyMine = deckKey === "mine" && items.length === 0;
+
+    contentEl.innerHTML = `
+      <div class="home-canvas">
+        <header class="hero-header">
+          <h1 class="hero-title">想看电影？Cue 一下就好</h1>
+          <p class="hero-sub" id="hero-sub">${esc(computeHeroSubtitle())}</p>
+          ${noticeHtml}
+        </header>
+
+        ${
+          isEmptyMine
+            ? renderMineEmptyStageHtml()
+            : `
+          <section class="cf-viewport" id="cf-viewport" aria-label="电影海报 Cover Flow 舞台">
+            <div class="cf-track" id="cf-track"></div>
+          </section>
+
+          <button type="button" class="stage-whisper num" id="stage-whisper" data-action="cue-center">点击中心海报搜 4K 片源</button>
+        `
+        }
+      </div>
+    `;
+
+    renderTopbarAndDock();
+
+    if (!isEmptyMine) {
+      bindCoverFlowGestures();
+      const fallbackIdx = defaultDeckIndex(items.length);
+      const savedIdx = state.savedPosByDeck[deckKey];
+      const startIdx = wrapIndex(savedIdx !== undefined ? savedIdx : fallbackIdx, items.length);
+      startChoreography(animate ? choreo : "done", startIdx);
+    } else {
+      clearMountedStageCards();
+      AmbientField.transitionTo(PALETTES.dune2, 900);
+    }
+
+    if (animate) {
+      contentEl.classList.remove("entering");
+      void contentEl.offsetWidth;
+      contentEl.classList.add("entering");
+      setTimeout(() => contentEl.classList.remove("entering"), 1200);
     }
   }
-  updateDock();
-}
-function updateDock() {
-  const tasks = state.tasks || [];
-  const need = tasks.filter((t) => ATTENTION.includes(t.status)).length;
-  const active = tasks.filter((t) => ACTIVE.includes(t.status)).length;
-  const count = $("#nav-count");
-  const ct = need ? String(need) : "";
-  if (count.textContent !== ct) count.textContent = ct;
-  count.hidden = !need;
-  const dock = $("#download-dock");
-  const show = (need || active) && state.page !== "tasks";
-  const label = need ? `${need} 部需要处理 · 查看` : `${active} 部正在下载 · 查看`;
-  if ($("#dock-label").textContent !== label) $("#dock-label").textContent = label;
-  dock.hidden = !show;
-  document.body.classList.toggle("dock-on", !!show);
-}
-async function refreshTasks() {
-  try {
-    applyTasks(await api("/tasks"));
-    if (state.page === "tasks" && !state.inflight && !$("#dialog").open && document.visibilityState === "visible") await render({ silent: true });
-  } catch {
-    /* 手动刷新会显示错误 */
-  }
-}
 
-/* ---------- 片单 ---------- */
+  function bindCoverFlowGestures() {
+    const viewport = $("#cf-viewport");
+    if (!viewport) return;
 
-function subCard(s) {
-  const lists = s.statuses.map((x) => LIST_NAME[x]).join(" / ");
-  const mode = !s.enabled ? "已暂停同步" : s.auto_download ? `自动下载到 ${esc(state.connections.find((c) => c.id === s.downloader_id)?.name || "115")}` : "只同步片单，不自动下载";
-  let sync = "还没有同步过";
-  if (s.last_poll) {
-    const snap = s.snapshot;
-    const ok = /^已同步/.test(s.message || "");
-    sync = (snap && ok ? `豆瓣显示 ${snap.declared ?? snap.visible} 条，可读取 ${snap.visible} 条` : esc(s.message || "已同步")) + ` · ${stamp(s.last_poll)} 同步`;
-  }
-  return `<article class="card sub-card" data-key="${esc(s.id)}"><div class="sub-text"><h3>${esc(s.name)}</h3><p class="card-desc">豆瓣 ID ${esc(s.user_id)} · ${lists} · ${mode}</p><p class="meta">${sync}</p></div><div class="card-actions"><button class="button small-button sync-button" data-sync="${esc(s.id)}" aria-label="立即同步：${esc(s.name)}">立即同步</button><button class="button small-button" data-sub-edit="${esc(s.id)}" aria-label="编辑：${esc(s.name)}">编辑</button></div></article>`;
-}
-const isWaiting = (i) => ["waiting", "needs_review"].includes(i.status) && !i.task_id;
-const isDone = (i) => !!i.task_id;
-function watchFilter() {
-  const items = state.watch || [];
-  const f = state.params.get("filter");
-  if (["waiting", "done", "all"].includes(f)) return f;
-  return items.some(isWaiting) ? "waiting" : "all";
-}
-function watchTabsHTML() {
-  const items = state.watch || [];
-  const f = watchFilter();
-  const tabs = [
-    ["waiting", "未找到资源", items.filter(isWaiting).length],
-    ["done", "已下载", items.filter(isDone).length],
-    ["all", "全部", items.length],
-  ];
-  return `<div class="segmented" role="group" aria-label="按状态筛选">${tabs.filter(([v, , n]) => n > 0 || v === f || v === "all").map(([v, l, n]) => `<button data-filter="${v}" class="${f === v ? "selected" : ""}" aria-pressed="${f === v}">${l}<small>${n}</small></button>`).join("")}</div>`;
-}
-function watchListHTML() {
-  const f = watchFilter();
-  const text = state.subText.trim().toLowerCase();
-  const taskMap = new Map((state.tasks || []).map((t) => [t.id, t]));
-  let items = state.watch || [];
-  if (f === "waiting") items = items.filter(isWaiting);
-  if (f === "done") items = items.filter(isDone);
-  if (text) items = items.filter((i) => String(i.title).toLowerCase().includes(text));
-  if (!items.length) {
-    if (text) return `<p class="empty-line">没有匹配「${esc(state.subText.trim())}」的影片</p>`;
-    if (f === "waiting") return `<p class="empty-line">片单里的影片都已找到资源</p>`;
-    if (f === "done") return `<p class="empty-line">还没有已下载的影片</p>`;
-    return `<p class="empty-line">这里还没有影片</p>`;
-  }
-  // 分段已经说明了状态：「未找到资源」里不再逐行写，「已下载」里只写还没入库的
-  // 「全部」里不写「订阅前已标记」，只写需要留意的状态
-  const showBadge = (st) => (f === "all" && st !== "baseline") || (f === "done" && st !== "completed");
-  const lastSearch = f === "waiting" ? Math.max(0, ...items.map((i) => i.last_search || 0)) : 0;
-  const note = lastSearch ? `<p class="watch-note">上次查找 ${stamp(lastSearch)}，每 6 小时自动再找一次</p>` : "";
-  return `${note}<div class="list compact">${items
-    .map((i) => {
-      const t = i.task_id ? taskMap.get(i.task_id) : null;
-      const status = t ? t.status : i.status;
-      const st = showBadge(status) ? badge(status) : "";
-      return `<article class="result" data-key="${esc(i.id)}"><div class="result-main"><h3>${esc(i.title)}<span class="small">${i.year || "年份未知"}</span></h3></div><div class="result-actions">${st}<button class="text-button" data-search="${esc(i.title)}" data-year="${esc(i.year || "")}" aria-label="搜索资源：${esc(i.title)}">搜索资源 ›</button></div></article>`;
-    })
-    .join("")}</div>`;
-}
+    viewport.addEventListener(
+      "wheel",
+      (e) => {
+        if (state.drawerMode || dialogEl.open) return;
+        const dominant = Math.abs(e.deltaX) >= Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        if (Math.abs(dominant) < 1.5) return;
+        e.preventDefault();
 
-/* ---------- 片库 ---------- */
+        const p = state.phys;
+        const isDiscreteWheel = e.deltaMode === 1 || (Math.abs(e.deltaX) === 0 && Math.abs(e.deltaY) >= 48);
 
-const SMALL_FILE = 50 * 1024 ** 2;
-function libListHTML() {
-  const { data, drive } = state.lib;
-  // 只有显示了筛选框才按筛选文字过滤
-  const text = data.items.length > 20 ? state.libText.trim().toLowerCase() : "";
-  const kind = (f) => (f.is_dir ? 0 : VIDEO_EXT.test(f.name) && (f.size || 0) >= SMALL_FILE ? 1 : 2);
-  const rows = data.items
-    .map((f) => ({ f, r: parseRelease(f.name), k: kind(f) }))
-    .filter(({ f, r }) => !text || r.title.toLowerCase().includes(text) || f.name.toLowerCase().includes(text))
-    .sort((a, b) => a.k - b.k || a.r.title.localeCompare(b.r.title, "zh-Hans-CN"));
-  if (!rows.length) return `<p class="empty-line">没有匹配「${esc(state.libText.trim())}」的项目</p>`;
-  // 子文件夹里只有一个主视频、且解析出的是外文名时，用文件夹的中文片名
-  const videos = rows.filter((x) => x.k === 1);
-  if (data.parent && videos.length === 1) {
-    const folder = parseRelease(data.path.split("/").filter(Boolean).pop() || "");
-    const v = videos[0].r;
-    const cjk = /[\u4e00-\u9fff]/;
-    if (cjk.test(folder.title) && !cjk.test(v.title) && (!v.year || !folder.year || String(v.year) === String(folder.year))) videos[0].r = { ...v, title: folder.title };
-  }
-  const rowHTML = ({ f, r, k }) => {
-    const collection = f.is_dir && /合集|共\s*\d+\s*部/.test(f.name) && !/合集/.test(r.title) ? '<span class="tag">合集</span>' : "";
-    const info = f.is_dir ? [r.year, r.quality].filter(Boolean).join(" · ") : [r.year, r.quality, size(f.size)].filter(Boolean).join(" · ");
-    const cls = ["folder", "video", "other"][k];
-    const action = f.is_dir
-      ? `<a class="text-button" href="#${esc(libraryHash(f.path, drive.id))}" data-folder="${esc(f.path)}" aria-label="打开 ${esc(r.title)}">打开 ›</a>`
-      : `<button class="text-button" data-path="${esc(f.path)}" aria-label="复制路径：${esc(f.name)}">复制路径</button>`;
-    return `<article class="result lib-row ${cls}" data-key="${esc(f.path)}"><div class="result-main"><h3 title="${esc(f.name)}">${esc(r.title)}${collection}</h3>${info ? `<p class="info">${esc(info)}</p>` : ""}</div><div class="result-actions">${action}</div></article>`;
-  };
-  // 小文件（多是广告、字幕、图片）折成一行，点开再看
-  const main = rows.filter((x) => x.k !== 2);
-  const small = rows.filter((x) => x.k === 2);
-  if (!main.length || !small.length) return `<div class="list">${rows.map(rowHTML).join("")}</div>`;
-  return `<div class="list">${main.map(rowHTML).join("")}</div><details class="lib-more"><summary>另有 ${small.length} 个小文件</summary><div class="list">${small.map(rowHTML).join("")}</div></details>`;
-}
+        if (isDiscreteWheel && !p.wheelSnapTimer) {
+          const step = dominant > 0 ? 1 : -1;
+          p.target = clampTargetIfNonCircular(Math.round(p.target) + step);
+          wakePhysics();
+          p.wheelSnapTimer = setTimeout(() => {
+            p.wheelSnapTimer = null;
+          }, 95);
+          return;
+        }
 
-/* ---------- 设置 ---------- */
+        const cardDelta = clamp(dominant / 230, -1.25, 1.25);
+        p.target = clampTargetIfNonCircular(p.target + cardDelta);
+        wakePhysics();
 
-function connectionCard(c) {
-  const r = state.testResults[c.id];
-  const addr = [c.config.url, c.config.root, c.has_token ? "已保存令牌" : ""].filter(Boolean).map(esc).join(" · ");
-  const result = r ? `<p class="test-line${r.ok ? "" : " fail"}">${r.ok ? `连接正常 · ${r.time}` : `连接失败 · ${r.time} · 请检查地址、令牌、权限和网络`}</p>` : "";
-  return `<article class="card connection${c.enabled ? "" : " disabled"}" data-key="${esc(c.id)}"><div class="card-head"><span class="service-icon">${KIND_ICON[c.kind] || "{ }"}</span><div><h3>${esc(c.name)}${c.enabled ? "" : badge("needs_review", "已停用")}</h3>${c.name === KIND_NAME[c.kind] ? "" : `<p class="kind">${esc(KIND_NAME[c.kind] || c.kind)}</p>`}</div></div><p class="card-desc addr">${addr}</p>${result}<div class="card-actions"><button class="button small-button test-button" data-test="${esc(c.id)}" aria-label="测试连接：${esc(c.name)}">测试连接</button><button class="button small-button" data-edit="${esc(c.id)}" aria-label="编辑：${esc(c.name)}">编辑</button><button class="text-button" data-delete="${esc(c.id)}" aria-label="移除：${esc(c.name)}">移除</button></div></article>`;
-}
-
-async function testConnection(id, b) {
-  const c = state.connections.find((x) => x.id === id);
-  const restore = b ? busy(b, "正在测试…") : () => {};
-  const time = stamp(Date.now() / 1000, false);
-  try {
-    const res = await api("/connections/" + id + "/test", {});
-    state.testResults[id] = { ok: true, time };
-    const n = (res.message || "").match(/共\s*(\d+)\s*个/);
-    toast(c?.kind === "cd2" ? (n ? `连接正常，入库目录里有 ${n[1]} 项` : "连接正常") : "连接正常，搜索服务可以访问");
-  } catch {
-    state.testResults[id] = { ok: false, time };
-    toast("连接失败，请检查地址、令牌、权限和网络", { error: true });
-  }
-  restore();
-  if (["connections", "setup"].includes(state.page)) await render();
-}
-
-/* ---------- 弹窗 ---------- */
-
-let dialogTrigger = null;
-let dialogResolve = null;
-function openDialog(title, bodyHTML, actionsHTML, { form = false, trigger } = {}) {
-  dialogTrigger = trigger || dialogTrigger || document.activeElement;
-  const tag = form ? "form" : "div";
-  $("#dialog-content").innerHTML = `<div class="dialog-head"><h2 id="dialog-title">${title}</h2><button type="button" class="dialog-close" data-close aria-label="关闭">✕</button></div><${tag} class="dialog-main"${form ? ' id="modal-form" novalidate' : ""}><div class="dialog-body">${bodyHTML}</div><div class="dialog-foot">${form ? '<p class="error" id="form-error" role="alert"></p>' : ""}<div class="dialog-actions">${actionsHTML}</div></div></${tag}>`;
-  const d = $("#dialog");
-  if (!d.open) d.showModal();
-  const first = $$("#dialog-content .dialog-body input:not([type=hidden]):not([disabled]), #dialog-content .dialog-body select:not([disabled]), #dialog-content .dialog-body textarea").find((el) => !el.closest("[hidden]"));
-  (first || $("#dialog-content [data-close].button") || $("#dialog-content .dialog-actions button"))?.focus();
-}
-function closeDialog() {
-  const d = $("#dialog");
-  if (!d.open) return finishDialog();
-  if (!motionOK()) {
-    d.close();
-    return finishDialog();
-  }
-  if (d.classList.contains("closing")) return;
-  d.classList.add("closing");
-  setTimeout(() => {
-    d.classList.remove("closing");
-    if (d.open) d.close();
-    finishDialog();
-  }, 180);
-}
-/* 关闭后的收尾：结束确认弹窗、清空内容、焦点回到触发按钮（不存在就给 h1）。可重复调用。 */
-function finishDialog() {
-  if ($("#dialog").open || !$("#dialog-content").innerHTML) return;
-  $("#dialog-content").innerHTML = "";
-  if (dialogResolve) {
-    const r = dialogResolve;
-    dialogResolve = null;
-    r(false);
-  }
-  const t = dialogTrigger;
-  dialogTrigger = null;
-  if (t && t.isConnected && t !== document.body) t.focus({ preventScroll: true });
-  else focusH1();
-}
-$("#dialog").addEventListener("close", finishDialog);
-$("#dialog").addEventListener("cancel", (ev) => {
-  ev.preventDefault();
-  closeDialog();
-});
-
-function confirmDialog({ title, body, action, danger = false, trigger }) {
-  return new Promise((resolve) => {
-    openDialog(
-      esc(title),
-      `<p class="lead">${body}</p>`,
-      `<button type="button" class="button" data-close>取消</button><button type="button" class="${danger ? "button danger" : "primary"}" data-confirm>${esc(action)}</button>`,
-      { trigger },
+        if (p.wheelSnapTimer) clearTimeout(p.wheelSnapTimer);
+        p.wheelSnapTimer = setTimeout(() => {
+          p.wheelSnapTimer = null;
+          const projected = p.target + clamp(p.vel * 0.08, -0.45, 0.45);
+          p.target = clampTargetIfNonCircular(Math.round(projected));
+          wakePhysics();
+        }, 130);
+      },
+      { passive: false }
     );
-    dialogResolve = resolve;
-    $("#dialog-content [data-close].button").focus();
-  });
-}
 
-const formEnd = (label) => `<button type="button" class="button" data-close>取消</button><button type="submit" class="primary">${label}</button>`;
-
-function formHandler(fn) {
-  const form = $("#modal-form");
-  form.addEventListener("submit", async (ev) => {
-    ev.preventDefault();
-    const button = $("button[type=submit]", form);
-    const err = $("#form-error");
-    err.textContent = "";
-    $$("[aria-invalid]", form).forEach((el) => el.removeAttribute("aria-invalid"));
-    button.disabled = true;
-    try {
-      await fn(new FormData(form), form);
-      closeDialog();
-    } catch (e) {
-      err.textContent = e.message;
-      const field = e.field && $("#" + e.field);
-      if (field) {
-        field.setAttribute("aria-invalid", "true");
-        field.focus();
+    viewport.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || state.drawerMode || dialogEl.open) return;
+      const now = performance.now();
+      if (state.phys.wheelSnapTimer) {
+        clearTimeout(state.phys.wheelSnapTimer);
+        state.phys.wheelSnapTimer = null;
       }
-    } finally {
-      if (button.isConnected) button.disabled = false;
-    }
-  });
-}
-
-const KIND_FIELDS = {
-  gateway: { url: "服务地址", urlPh: "https://", root: false },
-  alist: { url: "服务地址", urlPh: "https://", root: "搜索根目录", rootPh: "/", rootNote: "" },
-  json: { url: "目录文件地址", urlPh: "目录文件的完整地址", root: false },
-  cd2: { url: "CD2 地址", urlPh: "http://192.168.1.10:19798", root: "入库根目录", rootPh: "/115/电影", rootNote: "CD2 里已经存在的文件夹，影片会存到这里" },
-};
-function applyKind(kind) {
-  const k = KIND_FIELDS[kind] || KIND_FIELDS.gateway;
-  $("#conn-url-label").textContent = k.url;
-  $("#conn-url").placeholder = k.urlPh;
-  $("#conn-root-field").hidden = !k.root;
-  if (k.root) {
-    $("#conn-root-label").textContent = k.root;
-    $("#conn-root").placeholder = k.rootPh;
-    $("#conn-root-note").textContent = k.rootNote;
-    $("#conn-root-note").hidden = !k.rootNote;
-  }
-  $("#conn-cd2-note").hidden = kind !== "cd2";
-}
-
-function connectionDialog(id, preset, trigger) {
-  const c = state.connections.find((x) => x.id === id);
-  const kind = c?.kind || preset || "gateway";
-  const lockedKind = !!c || preset === "cd2";
-  const kindField = c
-    ? `<div class="field"><span class="label">服务类型</span><p class="plain">${KIND_NAME[c.kind]}</p></div>`
-    : preset === "cd2"
-      ? ""
-      : `<div class="field"><label for="conn-kind">服务类型</label><select id="conn-kind" name="kind">${Object.entries(KIND_NAME).map(([v, n]) => `<option value="${v}"${v === kind ? " selected" : ""}>${n}</option>`).join("")}</select></div>`;
-  openDialog(
-    c ? "编辑连接" : preset === "cd2" ? "连接 115" : "添加连接",
-    `<p class="lead">地址和令牌只保存在这台电脑上。</p><div class="form-grid">${kindField}<div class="field"><label for="conn-name">名称</label><input id="conn-name" name="name" maxlength="100" placeholder="例如 我的 115" value="${esc(c?.name || "")}"></div><div class="field"><label for="conn-url" id="conn-url-label">服务地址</label><input id="conn-url" name="url" type="url" value="${esc(c?.config.url || "")}"></div><div class="field"><label for="conn-token">访问令牌</label><input id="conn-token" name="token" type="password" autocomplete="new-password" placeholder="${c?.has_token ? "已保存，不修改请留空" : "填写访问令牌"}"></div><div class="field" id="conn-root-field"><label for="conn-root" id="conn-root-label">入库根目录</label><input id="conn-root" name="root" value="${esc(c?.config.root || "")}"><p class="form-note" id="conn-root-note"></p></div><label class="check"><input name="enabled" type="checkbox"${c && !c.enabled ? "" : " checked"}>启用这个连接</label><p class="form-note" id="conn-cd2-note">115 在你自己的 CD2 里登录，这里只填 CD2 的地址和令牌。</p></div>`,
-    formEnd("保存"),
-    { form: true, trigger },
-  );
-  applyKind(kind);
-  if (!lockedKind) $("#conn-kind").addEventListener("change", (e) => applyKind(e.target.value));
-  formHandler(async (f) => {
-    const k = c?.kind || preset || f.get("kind");
-    const name = String(f.get("name") || "").trim();
-    const url = String(f.get("url") || "").trim();
-    const root = String(f.get("root") || "").trim();
-    if (!name) throw new FieldError("请填写名称。", "conn-name");
-    if (!/^https?:\/\/\S+$/i.test(url)) throw new FieldError("请填写以 http:// 或 https:// 开头的地址。", "conn-url");
-    if (k === "cd2" && !root.startsWith("/")) throw new FieldError("请填写以 / 开头的完整路径，例如 /115/电影", "conn-root");
-    const config = { url, token: f.get("token") || "" };
-    if (k === "cd2" || k === "alist") config.root = root || "/";
-    else if (k === "json" && c?.config.root) config.root = c.config.root;
-    if (k !== "gateway" && c?.config.strip_prefix) config.strip_prefix = c.config.strip_prefix;
-    const saved = await api("/connections", { ...(c ? { id: c.id } : {}), name, kind: k, config, enabled: f.has("enabled") });
-    const sid = saved?.id || c?.id;
-    toast("已保存连接", sid ? { action: { label: "测试", run: () => testConnection(sid) } } : {});
-    render();
-  });
-}
-
-/* 文件选择：隐藏原生控件，用和整站一致的胶囊按钮，旁边写文件名 */
-function filePicker(id, name, accept, label) {
-  return `<div class="file-pick"><input id="${id}" name="${name}" type="file" accept="${accept}" class="sr-only"><label class="button small-button" for="${id}">${label}</label><span class="file-name" id="${id}-name">未选择文件</span></div>`;
-}
-
-function gatewayDialog(trigger) {
-  openDialog(
-    "导入检索授权",
-    `<p class="lead">选择服务提供者发给你的 .json 授权文件。授权只保存在这台电脑上，不要转发给别人。</p><div class="form-grid"><div class="field"><span class="label">授权文件</span>${filePicker("bundle", "bundle", ".json,application/json", "选择授权文件")}<p class="form-note" id="bundle-preview" hidden></p></div></div>`,
-    formEnd("导入"),
-    { form: true, trigger },
-  );
-  let parsed = null;
-  const readBundle = async (file) => {
-    if (!file || !file.size) throw new FieldError("请选择授权文件。", "bundle");
-    if (file.size > 16384) throw new FieldError("授权文件格式不对。", "bundle");
-    let b;
-    try {
-      b = JSON.parse(await file.text());
-    } catch {
-      throw new FieldError("授权文件格式不对。", "bundle");
-    }
-    if (typeof b?.url !== "string" || !b.url || typeof b.token !== "string" || !b.token) throw new FieldError("授权文件里缺少地址或令牌。", "bundle");
-    return b;
-  };
-  $("#bundle").addEventListener("change", async (e) => {
-    $("#bundle-name").textContent = e.target.files[0]?.name || "未选择文件";
-    const p = $("#bundle-preview");
-    try {
-      parsed = await readBundle(e.target.files[0]);
-      p.textContent = "地址：" + parsed.url;
-    } catch (err) {
-      parsed = null;
-      p.textContent = err.message;
-    }
-    p.hidden = false;
-  });
-  formHandler(async (f) => {
-    const bundle = parsed || (await readBundle(f.get("bundle")));
-    const saved = await api("/connections", { name: "云端检索", kind: "gateway", config: { url: bundle.url, token: bundle.token }, enabled: true });
-    toast("已导入检索授权", saved?.id ? { action: { label: "测试", run: () => testConnection(saved.id) } } : {});
-    render();
-  });
-}
-
-function importDialog(trigger) {
-  openDialog(
-    "导入种子或磁力",
-    `<p class="lead">导入后会出现在找片结果最上方，再点「存入 115」开始下载。</p><div class="form-grid"><div class="field"><label for="import-magnet">磁力链接</label><textarea id="import-magnet" name="magnet" placeholder="magnet:?xt=urn:btih:…"></textarea></div><div class="field"><span class="label">或选择种子文件</span>${filePicker("import-file", "file", ".torrent", "选择种子文件")}<p class="form-note">.torrent 文件，最大 8 MB</p><p class="form-note" id="import-both" hidden>已选择种子文件，将忽略磁力链接。</p></div><div class="field"><label for="import-title">名称</label><input id="import-title" name="title" maxlength="200" placeholder="自动从磁力或文件名读取，也可以自己填"></div></div>`,
-    formEnd("导入"),
-    { form: true, trigger },
-  );
-  const magnet = $("#import-magnet");
-  const file = $("#import-file");
-  const title = $("#import-title");
-  const both = () => ($("#import-both").hidden = !(file.files[0] && magnet.value.trim()));
-  // 名称是自动填的就允许被后来的来源覆盖；用户自己改过就不动
-  let autoTitle = true;
-  const autoFill = (v) => {
-    if (!v || (!autoTitle && title.value.trim())) return;
-    title.value = v.slice(0, 200);
-    autoTitle = true;
-  };
-  title.addEventListener("input", () => (autoTitle = !title.value.trim()));
-  magnet.addEventListener("input", () => {
-    const v = magnet.value.trim();
-    // 已选了种子文件时以文件为准
-    if (v.startsWith("magnet:?") && !file.files[0]) autoFill(new URLSearchParams(v.slice(8)).get("dn"));
-    both();
-  });
-  file.addEventListener("change", () => {
-    const f = file.files[0];
-    $("#import-file-name").textContent = f ? f.name : "未选择文件";
-    if (f) autoFill(f.name.replace(/\.torrent$/i, ""));
-    both();
-  });
-  formHandler(async (f) => {
-    const m = String(f.get("magnet") || "").trim();
-    const fl = f.get("file");
-    const hasFile = fl && fl.size;
-    if (!m && !hasFile) throw new FieldError("请粘贴磁力链接或选择种子文件。", "import-magnet");
-    if (!hasFile && !m.startsWith("magnet:?")) throw new FieldError("磁力链接应以 magnet:? 开头。", "import-magnet");
-    if (hasFile && fl.size > 8 * 1024 * 1024) throw new FieldError("种子文件不能超过 8 MB。", "import-file");
-    const name = String(f.get("title") || "").trim();
-    if (!name) throw new FieldError("请填写名称。", "import-title");
-    let torrent = "";
-    if (hasFile) {
-      const bytes = new Uint8Array(await fl.arrayBuffer());
-      let raw = "";
-      for (let i = 0; i < bytes.length; i += 8192) raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
-      torrent = btoa(raw);
-    }
-    const r = await api("/import", { title: name, magnet: hasFile ? "" : m, torrent });
-    closeDialog();
-    addImported(r);
-  });
-}
-
-async function subscriptionDialog(id, trigger) {
-  const subs = id ? await api("/subscriptions") : [];
-  const s = subs.find((x) => x.id === id);
-  const list = drives();
-  const auto = s ? s.auto_download : true;
-  const idField = s
-    ? `<div class="field"><span class="label">豆瓣用户 ID</span><p class="plain">${esc(s.user_id)}</p></div><div class="field"><span class="label">同步哪些片单</span><p class="plain">${s.statuses.map((x) => LIST_NAME[x]).join(" / ")}</p><p class="form-note">要换账号或片单范围，请新建订阅。</p></div>`
-    : `<div class="field"><label for="sub-user">豆瓣用户 ID</label><input id="sub-user" name="user_id" placeholder="例如 123456789" autocomplete="off"></div><fieldset class="field"><legend class="label">同步哪些片单</legend><div class="checks">${Object.entries(LIST_NAME)
-        .map(([v, n]) => `<label class="check"><input type="checkbox" name="statuses" value="${v}"${v === "wish" ? " checked" : ""}>${n}</label>`)
-        .join("")}</div></fieldset>`;
-  const downloader = list.length
-    ? `<div class="field" id="sub-downloader-field"><label for="sub-downloader">下载位置</label><select id="sub-downloader" name="downloader_id">${list.map((c) => `<option value="${esc(c.id)}"${(s?.downloader_id || currentDownloader()?.id) === c.id ? " selected" : ""}>${esc(c.name)}</option>`).join("")}</select></div>`
-    : `<p class="form-note warn" id="sub-downloader-field">自动下载需要先连接 115。<button type="button" class="text-button" data-action="setup-drive">去连接</button></p>`;
-  openDialog(
-    s ? "编辑豆瓣片单" : "添加豆瓣片单",
-    `${s ? "" : '<p class="lead">填豆瓣个人主页地址里 people/ 后面的 ID，不需要豆瓣密码。</p>'}<div class="form-grid"><div class="field"><label for="sub-name">订阅名称</label><input id="sub-name" name="name" maxlength="100" value="${esc(s?.name || "我的豆瓣想看")}"></div>${idField}<label class="check"><input type="checkbox" id="sub-auto" name="auto_download"${auto ? " checked" : ""}>新标记的影片自动找资源并下载</label>${downloader}${
-      s ? "" : '<div class="field"><label class="check"><input type="checkbox" name="import_history">首次同步也下载以前标记的影片</label><p class="form-note">不勾选时，只下载订阅之后新标记的影片。</p></div>'
-    }<label class="check"><input type="checkbox" name="enabled"${s && !s.enabled ? "" : " checked"}>定时同步（每 10 分钟）</label></div>`,
-    formEnd("保存"),
-    { form: true, trigger },
-  );
-  const toggle = () => ($("#sub-downloader-field").hidden = !$("#sub-auto").checked);
-  toggle();
-  $("#sub-auto").addEventListener("change", toggle);
-  formHandler(async (f) => {
-    const name = String(f.get("name") || "").trim();
-    if (!name) throw new FieldError("请填写订阅名称。", "sub-name");
-    const userId = s ? s.user_id : String(f.get("user_id") || "").trim();
-    if (!s && !/^[A-Za-z0-9_-]{1,80}$/.test(userId)) throw new FieldError("请填写豆瓣用户 ID，只包含字母、数字、下划线或短横线。", "sub-user");
-    const statuses = s ? s.statuses : f.getAll("statuses");
-    if (!statuses.length) throw Error("至少选一个片单。");
-    const autoDl = f.has("auto_download");
-    if (autoDl && !list.length) throw Error("自动下载需要先连接 115。");
-    await api("/subscriptions", {
-      ...(s ? { id: s.id } : {}),
-      name,
-      user_id: userId,
-      statuses,
-      auto_download: autoDl,
-      downloader_id: f.get("downloader_id") || s?.downloader_id || list[0]?.id || "",
-      import_history: s ? s.import_history || false : f.has("import_history"),
-      enabled: f.has("enabled"),
+      state.drag = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        anchorPos: state.phys.pos,
+        dragging: false,
+        samples: [{ x: e.clientX, t: now }],
+      };
     });
-    toast("已保存订阅");
-    render();
-  });
-}
 
-/* ---------- 动作 ---------- */
+    viewport.addEventListener("pointermove", (e) => {
+      const dr = state.drag;
+      if (!dr || e.pointerId !== dr.pointerId) return;
+      const dx = e.clientX - dr.startX;
+      const dy = e.clientY - dr.startY;
+      const now = performance.now();
 
-async function addToDrive(b) {
-  const d = currentDownloader();
-  if (!d) return connectionDialog(undefined, "cd2", b);
-  const rid = b.dataset.download;
-  const restore = busy(b, "正在存入…");
-  const clicked = Date.now() / 1000;
-  const known = new Set((state.tasks || []).map((t) => t.id));
-  try {
-    const t = await api("/tasks", { resource_id: rid, downloader_id: d.id });
-    const existed = known.has(t.id) || (t.created && t.created < clicked - 5);
-    const label = existed ? "已在下载列表" : "已加入下载";
-    state.added.set(rid, label);
-    b.textContent = label;
-    b.removeAttribute("data-download");
-    b.disabled = true;
-    toast(existed ? `这个资源已经在下载列表里，状态：${STATUS[t.status] || t.status}` : `已加入下载：${t.title}`, { action: { label: "查看", run: () => go("tasks") } });
-    state.tasks = [...(state.tasks || []).filter((x) => x.id !== t.id), t];
-    updateDock();
-    refreshTasks();
-  } catch (e) {
-    restore();
-    toastError(e);
-  }
-}
-
-async function exportMagnets(b) {
-  const selected = visibleResults();
-  if (selected.length > 100) return;
-  if (selected.length > 24) {
-    const ok = await confirmDialog({ title: `导出 ${selected.length} 个磁力链接？`, body: "将逐条解析，可能需要一分钟。", action: "导出", trigger: b });
-    if (!ok) return;
-  }
-  const magnets = [];
-  try {
-    for (const [i, r] of selected.entries()) {
-      state.exporting = `正在导出 ${i + 1} / ${selected.length}…`;
-      const el = $('[data-action="export"]');
-      if (el) {
-        el.textContent = state.exporting;
-        el.disabled = true;
+      if (!dr.dragging) {
+        if (Math.abs(dx) > 7 && Math.abs(dx) > Math.abs(dy) * 1.1) {
+          dr.dragging = true;
+          state.phys.isDragging = true;
+          viewport.classList.add("is-dragging");
+          try {
+            viewport.setPointerCapture(e.pointerId);
+          } catch {
+            // 忽略捕获异常
+          }
+        } else {
+          return;
+        }
       }
-      magnets.push((await api("/resources/" + r.id + "/resolve", {})).magnet);
-    }
-    const url = URL.createObjectURL(new Blob([magnets.join("\n") + "\n"], { type: "text/plain" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "watching-everything-magnets.txt";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    toast(`已导出 ${magnets.length} 个磁力链接`);
-  } catch (e) {
-    toastError(e);
-  } finally {
-    state.exporting = "";
-    paintResults();
-  }
-}
 
-async function taskAction(b) {
-  const id = b.dataset.cancel || b.dataset.retry || b.dataset.undo;
-  const t = (state.tasks || []).find((x) => x.id === id);
-  const title = t?.title || "";
-  if (b.dataset.cancel) {
-    const restore = busy(b, "正在取消…");
+      dr.samples.push({ x: e.clientX, t: now });
+      while (dr.samples.length > 6 && now - dr.samples[0].t > 95) {
+        dr.samples.shift();
+      }
+
+      const pxPerCard = window.innerWidth <= 600 ? 155 : 215;
+      let nextTarget = dr.anchorPos - dx / pxPerCard;
+      const items = currentDeckItems();
+      if (items.length > 0 && items.length < 8) {
+        if (nextTarget < 0) nextTarget *= 0.32;
+        else if (nextTarget > items.length - 1) {
+          nextTarget = items.length - 1 + (nextTarget - (items.length - 1)) * 0.32;
+        }
+      }
+      state.phys.target = nextTarget;
+      wakePhysics();
+    });
+
+    const finishPointerDrag = (e) => {
+      const dr = state.drag;
+      if (!dr || (e.pointerId !== undefined && e.pointerId !== dr.pointerId)) return;
+      state.drag = null;
+      viewport.classList.remove("is-dragging");
+
+      if (!dr.dragging) return;
+      state.phys.isDragging = false;
+      state.suppressClickUntil = performance.now() + 260;
+
+      const now = performance.now();
+      const first = dr.samples[0];
+      const last = dr.samples[dr.samples.length - 1];
+      const dtSec = Math.max(0.016, (now - first.t) / 1000);
+      const pxPerCard = window.innerWidth <= 600 ? 155 : 215;
+      const vxCards = dtSec < 0.18 ? -(last.x - first.x) / pxPerCard / dtSec : 0;
+      const clampedVx = clamp(vxCards, -9, 9);
+
+      state.phys.vel = clampedVx;
+      const baseRound = Math.round(dr.anchorPos);
+      const projected = state.phys.pos + clampedVx * 0.22;
+      const snapped = clamp(Math.round(projected), baseRound - 3, baseRound + 3);
+      state.phys.target = clampTargetIfNonCircular(snapped);
+      wakePhysics();
+    };
+
+    viewport.addEventListener("pointerup", finishPointerDrag);
+    viewport.addEventListener("pointercancel", finishPointerDrag);
+
+    viewport.addEventListener("click", (e) => {
+      if (performance.now() < state.suppressClickUntil) return;
+      const cardEl = e.target.closest(".cf-card");
+      if (!cardEl) return;
+      const clickedVIdx = Number(cardEl.dataset.vidx);
+      if (Number.isNaN(clickedVIdx)) return;
+
+      const dist = clickedVIdx - state.phys.pos;
+      if (Math.abs(dist) > 0.36) {
+        state.phys.target = clampTargetIfNonCircular(clickedVIdx);
+        wakePhysics();
+        return;
+      }
+      cueCenterFilm();
+    });
+  }
+
+  function cueCenterFilm() {
+    const items = currentDeckItems();
+    if (!items.length) return;
+    const idx = wrapIndex(Math.round(state.phys.pos), items.length);
+    const item = items[idx];
+    if (!item) return;
+    const q = item.searchQuery || cleanMovieTitle(item.title);
+    state.returnToSheet = null;
+    if (searchInput) {
+      searchInput.value = q;
+      state.searchFilledFromCard = true;
+      syncSearchInputDecor();
+    }
+    runSearch(q);
+  }
+
+  window.addEventListener("resize", () => {
+    if (state.view === "home") renderStageFrame();
+  });
+
+  /* ---------- 丝滑进出浮层抽屉（保滚动位置刷新 + 返回列表闭环） ---------- */
+
+  function updateDrawerHtmlPreservingScroll(html) {
+    const oldBody = $(".drawer-body", drawerContent);
+    const prevScroll = oldBody ? oldBody.scrollTop : 0;
+    const activeFilter = document.activeElement?.id === "sheet-filter-input";
+    const selStart = activeFilter ? document.activeElement.selectionStart : null;
+    const selEnd = activeFilter ? document.activeElement.selectionEnd : null;
+
+    drawerContent.innerHTML = html;
+
+    const newBody = $(".drawer-body", drawerContent);
+    if (newBody && prevScroll > 0) {
+      newBody.scrollTop = prevScroll;
+    }
+    if (activeFilter) {
+      const nextInput = $("#sheet-filter-input", drawerContent);
+      if (nextInput) {
+        nextInput.focus({ preventScroll: true });
+        if (selStart !== null && selEnd !== null) {
+          try {
+            nextInput.setSelectionRange(selStart, selEnd);
+          } catch {
+            // 忽略不支持的光标设置
+          }
+        }
+      }
+    }
+  }
+
+  function openDrawerWithMode(mode, html, { historyDepth = 1 } = {}) {
+    if (state.drawerClosingTimer) {
+      clearTimeout(state.drawerClosingTimer);
+      state.drawerClosingTimer = null;
+    }
+    drawerBackdrop.classList.remove("is-closing");
+    state.drawerMode = mode;
+    drawerContent.innerHTML = html;
+    drawerBackdrop.hidden = false;
+    pushOverlayHistory(historyDepth);
+    syncOverlayBackdropState();
+  }
+
+  function cancelActiveSearch() {
+    state.searchSeq += 1;
+    if (state.searchAbort) {
+      state.searchAbort.abort();
+      state.searchAbort = null;
+    }
+    state.searching = false;
+  }
+
+  function clearAutoFilledSearchIfNeeded() {
+    if (state.searchFilledFromCard && searchInput) {
+      searchInput.value = "";
+      state.searchFilledFromCard = false;
+      syncSearchInputDecor();
+    }
+  }
+
+  function restoreSheetFromSearch({ fromPopstate = false } = {}) {
+    const snap = state.returnToSheet;
+    state.returnToSheet = null;
+    cancelActiveSearch();
+    clearAutoFilledSearchIfNeeded();
+    if (!fromPopstate && state.overlayDepth > 1) {
+      popOverlayHistoryTo(1);
+    }
+    state.sheetTab = snap?.tab || "watchlist";
+    state.sheetFilter = snap?.filter || "";
+    state.drawerMode = "sheet";
+    drawerContent.innerHTML = renderSheetDrawerHtml(false);
+    const body = $(".drawer-body", drawerContent);
+    if (body && snap?.scrollTop) {
+      body.scrollTop = snap.scrollTop;
+    }
+    syncOverlayBackdropState();
+  }
+
+  function closeDrawer({ fromPopstate = false } = {}) {
+    if (!state.drawerMode && drawerBackdrop.hidden) return;
+    const wasSearch = state.drawerMode === "search";
+    if (wasSearch) {
+      cancelActiveSearch();
+      clearAutoFilledSearchIfNeeded();
+    }
+    state.returnToSheet = null;
+    state.drawerMode = "";
+    if (!fromPopstate && state.overlayDepth > 0 && !dialogEl.open) {
+      popOverlayHistoryTo(0);
+    }
+    syncOverlayBackdropState();
+    drawerBackdrop.classList.add("is-closing");
+    if (state.drawerClosingTimer) clearTimeout(state.drawerClosingTimer);
+    state.drawerClosingTimer = setTimeout(() => {
+      drawerBackdrop.classList.remove("is-closing");
+      drawerBackdrop.hidden = true;
+      drawerContent.innerHTML = "";
+      state.drawerClosingTimer = null;
+    }, 330);
+  }
+
+  function getProcessedSearchItems() {
+    const res = state.searchResults;
+    const itemsAll = res?.items || [];
+    const seenKeys = new Set();
+    const deduped = [];
+    for (const it of itemsAll) {
+      if (it?.magnet && !it.info_hash) {
+        const h = extractMagnetHash(it.magnet);
+        if (h) it.info_hash = h;
+      }
+      const k = (it.info_hash || it.ref || it.path || `${it.name || it.title}|${it.size || ""}` || it.id || "")
+        .trim()
+        .toLowerCase();
+      if (!k || seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      deduped.push(it);
+    }
+    const sorted = sortSearchItems(deduped, state.query);
+    const filtered = sorted.filter((it) => {
+      const r = effectiveResolution(it);
+      if (state.filterRes === "2160") return r >= 2160;
+      if (state.filterRes === "1080") return r >= 1080 && r < 2160;
+      return true;
+    });
+    return { deduped: sorted, filtered };
+  }
+
+  function renderSearchDrawerHtml(animateRows = false) {
+    const res = state.searchResults;
+    const headTitle = `“${esc(state.query)}” 的高清片源`;
+    const backBtnHtml = state.returnToSheet
+      ? `<button type="button" class="drawer-back-btn" data-action="back-to-sheet">‹ 返回列表</button>`
+      : "";
+
+    if (state.searching) {
+      return `
+        <div class="drawer-head">
+          <div class="drawer-head-left">
+            ${backBtnHtml}
+            <h2 class="drawer-title" id="drawer-title">${headTitle}</h2>
+            <span class="drawer-sub">正在检索全网 4K / 1080P 片源...</span>
+          </div>
+          <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭搜索结果">×</button>
+        </div>
+        <div class="drawer-body">
+          <div class="empty-row">正在连接云端片源网关查找高清版本，请稍候...</div>
+        </div>
+      `;
+    }
+
+    const mode = state.data?.mode || "magnet";
+    const has115 = Boolean(state.data?.has_115);
+    const { deduped, filtered } = getProcessedSearchItems();
+    const { byId: tasksById, byHash: tasksByHash } = taskMaps();
+
+    const rows = filtered
+      .map((it) => {
+        const resLabel = formatRes(effectiveResolution(it));
+        const sz = formatBytes(it.size) || extractSizeFromName(it.name);
+        const featTags = extractFeatureTags(it.name);
+
+        const badges = [];
+        if (resLabel === "4K") {
+          badges.push(`<span class="badge gold">4K UHD</span>`);
+        } else if (resLabel) {
+          badges.push(`<span class="badge blue">${esc(resLabel)}</span>`);
+        }
+        for (const tg of featTags) {
+          badges.push(`<span class="badge ${tg.cls ? esc(tg.cls) : ""}">${esc(tg.text)}</span>`);
+        }
+        if (sz) badges.push(`<span class="num">${esc(sz)}</span>`);
+        if (it.year) badges.push(`<span class="num">${esc(it.year)}</span>`);
+
+        const knownMag =
+          getCachedMagnetSync(it.id) || (it.magnet && String(it.magnet).startsWith("magnet:?") ? it.magnet : "");
+        const hash = it.info_hash || (knownMag ? extractMagnetHash(knownMag) : "");
+        if (hash && !it.info_hash) it.info_hash = hash;
+
+        const mappedTaskId = state.taskByRid.get(it.id);
+        const matchedTask =
+          (hash && tasksByHash.get(hash)) || (mappedTaskId && tasksById.get(mappedTaskId)) || null;
+
+        let primaryBtn = "";
+        let secondaryBtn = "";
+        const magAttr = knownMag ? ` data-magnet="${esc(knownMag)}"` : "";
+
+        if (mode === "115") {
+          if (matchedTask && matchedTask.status === "completed") {
+            primaryBtn = `<span class="badge ok">已入库 115</span>`;
+          } else if (
+            matchedTask &&
+            ["queued", "submitting", "submitted", "downloading", "downloaded"].includes(matchedTask.status)
+          ) {
+            const pct = matchedTask.status === "downloading" ? ` ${Math.round(matchedTask.progress || 0)}%` : "";
+            primaryBtn = `<span class="badge blue num">正在存 115${pct}</span>`;
+          } else if (has115) {
+            primaryBtn = `<button type="button" class="primary btn-sm" data-action="save-115" data-rid="${esc(it.id)}">存 115</button>`;
+          } else {
+            primaryBtn = `<button type="button" class="primary btn-sm" data-action="open-115-bind">连接 115</button>`;
+          }
+          secondaryBtn = `<button type="button" class="text-link muted" data-action="copy-magnet" data-rid="${esc(it.id)}"${magAttr}>复制磁力</button>`;
+        } else {
+          primaryBtn = `<button type="button" class="primary btn-sm" data-action="copy-magnet" data-rid="${esc(it.id)}"${magAttr}>复制磁力</button>`;
+          secondaryBtn = `<button type="button" class="text-link" data-action="open-magnet" data-rid="${esc(it.id)}"${magAttr}>下载器打开 ›</button>`;
+        }
+
+        const displayTitle = formatSearchDisplayTitle(it);
+        return `
+          <li class="row-item" data-row-rid="${esc(it.id)}">
+            <div class="row-main">
+              <div class="row-title">${esc(displayTitle)}</div>
+              <div class="row-sub">${badges.join("")}</div>
+            </div>
+            <div class="row-actions">${primaryBtn}${secondaryBtn}</div>
+          </li>
+        `;
+      })
+      .join("");
+
+    const errors = res?.errors || [];
+    const errBanner = errors.length
+      ? `<div class="help error">${esc(errors.map((e) => `${e.source}：${e.message}`).join("；"))}</div>`
+      : "";
+
+    let emptyHtml = "";
+    if (!rows) {
+      if (errors.length > 0 && deduped.length === 0) {
+        emptyHtml = `<div class="empty-row"><span>暂时无法获取片源，请稍后重试。</span><button type="button" class="ghost btn-sm" data-action="retry-search">重新搜索</button></div>`;
+      } else if (deduped.length > 0 && state.filterRes !== "all") {
+        emptyHtml = `<div class="empty-row"><span>当前画质筛选下没有匹配片源，可切回“全部”查看其他清晰度版本。</span><button type="button" class="ghost btn-sm" data-action="filter-res" data-res="all">切回全部 (${deduped.length})</button></div>`;
+      } else {
+        emptyHtml = `<div class="empty-row">未找到相关高清片源，试试更简短的中文片名或英文原名。</div>`;
+      }
+    }
+
+    return `
+      <div class="drawer-head">
+        <div class="drawer-head-left">
+          ${backBtnHtml}
+          <h2 class="drawer-title" id="drawer-title">${headTitle}</h2>
+          <span class="drawer-sub num">共 ${filtered.length} 条可用源</span>
+        </div>
+        <div class="drawer-head-right">
+          <div class="segmented compact" role="tablist" aria-label="画质筛选">
+            <button type="button" class="${state.filterRes === "all" ? "active" : ""}" data-action="filter-res" data-res="all">全部</button>
+            <button type="button" class="${state.filterRes === "2160" ? "active" : ""}" data-action="filter-res" data-res="2160">4K</button>
+            <button type="button" class="${state.filterRes === "1080" ? "active" : ""}" data-action="filter-res" data-res="1080">1080P</button>
+          </div>
+        </div>
+        <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭">×</button>
+      </div>
+      <div class="drawer-body">
+        ${errBanner}
+        ${rows ? `<ul class="row-list ${animateRows ? "stagger-in" : ""}">${rows}</ul>` : emptyHtml}
+      </div>
+    `;
+  }
+
+  function renderWatchlistRowsHtml(animateRows = false) {
+    const d = state.data;
+    if (!d) return "";
+    const wl = d.watchlist || [];
+    const sub = d.douban;
+    const is115Mode = d.mode === "115";
+    const kw = state.sheetFilter.trim().toLowerCase();
+    const filteredWl = kw
+      ? wl.filter(
+          (w) =>
+            String(w.title || "").toLowerCase().includes(kw) ||
+            String(w.year || "").includes(kw)
+        )
+      : wl;
+    const { byId, byCleanTitle } = taskMaps();
+
+    if (!filteredWl.length) {
+      return `<div class="empty-row">${kw ? `没有匹配“${esc(state.sheetFilter.trim())}”的想看影片。` : "想看列表暂无影片。"}</div>`;
+    }
+
+    const rows = filteredWl
+      .map((w) => {
+        const clean = cleanMovieTitle(w.title);
+        const linked =
+          is115Mode && ((w.task_id && byId.get(w.task_id)) || byCleanTitle.get(clean.toLowerCase()));
+
+        let badge = `<span class="badge">既往想看</span>`;
+        let watchBtn = "";
+        let extraBtn = `<button type="button" class="primary btn-sm" data-action="quick-search" data-title="${esc(clean)}">Cue 搜片</button>`;
+
+        if (is115Mode && linked) {
+          if (linked.status === "completed") {
+            badge = `<span class="badge ok">已入库 115</span>`;
+            extraBtn = `<button type="button" class="ghost btn-sm" data-action="quick-search" data-title="${esc(clean)}">重搜</button>`;
+          } else if (["queued", "submitting", "submitted", "downloading", "downloaded"].includes(linked.status)) {
+            badge = `<span class="badge blue">正在存 115</span>`;
+            extraBtn = "";
+          }
+        } else if (w.status === "ready_magnet" && w.best_magnet) {
+          const rTag = formatRes(w.best_resolution);
+          badge = `<span class="badge ok">已找到${rTag ? ` ${rTag}` : "高清"}磁力</span>`;
+          extraBtn = `<button type="button" class="primary btn-sm" data-action="copy-raw-magnet" data-magnet="${esc(w.best_magnet)}">复制磁力</button>`;
+        } else if (w.status === "waiting" && sub?.enabled) {
+          badge = `<span class="badge blue">自动追更中</span>`;
+        } else if (w.status === "baseline" || w.status === "needs_review") {
+          badge = `<span class="badge">既往想看</span>`;
+          watchBtn = `<button type="button" class="ghost btn-sm" data-action="watch-item" data-wid="${esc(w.id)}">开启追更</button>`;
+        }
+
+        return `
+          <li class="row-item">
+            <div class="row-main">
+              <div class="row-title">${esc(w.title)}</div>
+              <div class="row-sub">${badge}${w.year ? `<span class="num">${esc(w.year)}</span>` : ""}</div>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="text-link muted" data-action="focus-on-stage" data-key="wl-${esc(w.id)}" data-wl-id="${esc(w.id)}" data-clean="${esc(clean.toLowerCase())}">舞台定位</button>
+              ${watchBtn}
+              ${extraBtn}
+            </div>
+          </li>
+        `;
+      })
+      .join("");
+
+    return `<ul class="row-list ${animateRows ? "stagger-in" : ""}">${rows}</ul>`;
+  }
+
+  function renderSheetDrawerHtml(animateRows = false) {
+    const d = state.data;
+    if (!d) return "";
+    const is115Mode = d.mode === "115";
+    const wl = d.watchlist || [];
+    const tasks = (d.tasks || []).filter((t) => t.status !== "cancelled");
+    if (!is115Mode && state.sheetTab === "tasks") {
+      state.sheetTab = "watchlist";
+    }
+    const isWl = !is115Mode || state.sheetTab !== "tasks";
+    const sub = d.douban;
+
+    let bodyHtml = "";
+    if (isWl) {
+      if (!sub) {
+        bodyHtml = `
+          <div class="empty-row">
+            <span>尚未绑定豆瓣账号，绑定后在豆瓣点“想看”即可自动追更。</span>
+            <button type="button" class="primary btn-sm" data-action="open-settings-douban">绑定豆瓣账号</button>
+          </div>
+        `;
+      } else {
+        const baselineCount = wl.filter((w) => w.status === "baseline" || w.status === "needs_review").length;
+        const watchAllBtn =
+          baselineCount > 0
+            ? `<button type="button" class="text-link" data-action="watch-all-baseline">全部纳入追更 (${baselineCount})</button>`
+            : "";
+
+        bodyHtml = `
+          <div class="sheet-filter-bar">
+            <div class="sheet-filter-top">
+              <span class="help">${esc(doubanDisplayName(sub))} · ${formatRelativeTime(sub.last_poll)} · 共 ${wl.length} 部</span>
+              <div class="row-actions">
+                ${watchAllBtn}
+                <button type="button" class="text-link" data-action="sync-douban" data-sid="${esc(sub.id)}">立即同步</button>
+                <button type="button" class="text-link muted" data-action="open-settings-douban">设置</button>
+              </div>
+            </div>
+            <input
+              id="sheet-filter-input"
+              class="input sheet-search-input"
+              type="search"
+              value="${esc(state.sheetFilter)}"
+              placeholder="在 ${wl.length} 部想看片单中快速搜索片名或年份..."
+              autocomplete="off"
+              aria-label="过滤想看片单"
+            />
+          </div>
+          <div id="sheet-list-slot">${renderWatchlistRowsHtml(animateRows)}</div>
+        `;
+      }
+    } else {
+      const taskRows = tasks
+        .map((t) => {
+          let badge = `<span class="badge blue">排队中</span>`;
+          let extra = "";
+          let actions = "";
+          let subInfoHtml = `<span>${esc(t.folder || t.message || "")}</span>`;
+
+          if (t.status === "completed") {
+            badge = `<span class="badge ok">已入库 115</span>`;
+            actions = `
+              <button type="button" class="text-link muted" data-action="focus-on-stage" data-key="task-${esc(t.id)}" data-clean="${esc(cleanMovieTitle(t.title).toLowerCase())}">舞台定位</button>
+              <button type="button" class="text-link muted" data-action="task-delete" data-tid="${esc(t.id)}">移除记录</button>
+            `;
+          } else if (t.status === "downloading") {
+            const pct = Math.max(0, Math.min(100, Math.round(t.progress || 0)));
+            badge = `<span class="badge blue num">下载中 ${pct}%</span>`;
+            extra = `<progress class="task-progress" max="100" value="${pct}"></progress>`;
+          } else if (t.status === "submitted" || t.status === "downloaded" || t.status === "submitting") {
+            badge = `<span class="badge blue">正在入库</span>`;
+            subInfoHtml = `<span>${esc(t.message || t.folder || "")}</span>`;
+          } else if (t.status === "failed") {
+            badge = `<span class="badge danger">失败</span>`;
+            // 优先醒目展示真实 115 错误原因，不再被 t.folder 短路吞掉
+            subInfoHtml = `<span class="task-err-text">${esc(t.message || "提交失败，请检查 115 登录态或离线配额")}</span>`;
+            actions = `
+              <button type="button" class="ghost btn-sm" data-action="task-retry" data-tid="${esc(t.id)}">重试</button>
+              <button type="button" class="text-link danger" data-action="task-delete" data-tid="${esc(t.id)}">移除</button>
+            `;
+          } else if (t.status === "needs_review") {
+            badge = `<span class="badge warn">待核对</span>`;
+            subInfoHtml = `<span class="task-warn-text">${esc(t.message || "提交超时待核对")}</span>`;
+            actions = `
+              <button type="button" class="ghost btn-sm" data-action="task-retry-confirm" data-tid="${esc(t.id)}">确认重试</button>
+              <button type="button" class="text-link danger" data-action="task-delete" data-tid="${esc(t.id)}">移除</button>
+            `;
+          } else if (t.status === "queued") {
+            actions = `<button type="button" class="text-link muted" data-action="task-cancel" data-tid="${esc(t.id)}">取消</button>`;
+          }
+          return `
+            <li class="row-item">
+              <div class="row-main">
+                <div class="row-title">${esc(cleanMovieTitle(t.title))}</div>
+                <div class="row-sub">${badge}${extra}${subInfoHtml}</div>
+              </div>
+              <div class="row-actions">${actions}</div>
+            </li>
+          `;
+        })
+        .join("");
+
+      bodyHtml = taskRows
+        ? `<ul class="row-list ${animateRows ? "stagger-in" : ""}">${taskRows}</ul>`
+        : `<div class="empty-row">暂无 115 入库记录，搜到影片点“存 115”后会出现在这里。</div>`;
+    }
+
+    const headerTitle = is115Mode ? "我的片单与入库" : "我的想看片单";
+    const tabsHtml = is115Mode
+      ? `
+        <div class="segmented compact" role="tablist">
+          <button type="button" class="${isWl ? "active" : ""}" data-action="sheet-tab" data-tab="watchlist">豆瓣想看 (${wl.length})</button>
+          <button type="button" class="${!isWl ? "active" : ""}" data-action="sheet-tab" data-tab="tasks">115 入库 (${tasks.length})</button>
+        </div>
+      `
+      : `<span class="drawer-sub num">${sub ? `共 ${wl.length} 部` : ""}</span>`;
+
+    return `
+      <div class="drawer-head">
+        <div class="drawer-head-left">
+          <h2 class="drawer-title" id="drawer-title">${headerTitle}</h2>
+          ${tabsHtml}
+        </div>
+        <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭">×</button>
+      </div>
+      <div class="drawer-body">${bodyHtml}</div>
+    `;
+  }
+
+  function openSearchDrawer(animateRows = false) {
+    const depth = state.returnToSheet ? 2 : 1;
+    openDrawerWithMode("search", renderSearchDrawerHtml(animateRows), { historyDepth: depth });
+  }
+
+  function openSheetDrawer(tab = "watchlist") {
+    state.returnToSheet = null;
+    state.sheetTab = state.data?.mode === "115" ? tab : "watchlist";
+    openDrawerWithMode("sheet", renderSheetDrawerHtml(true), { historyDepth: 1 });
+  }
+
+  /* ---------- 115 多通道扫码登录与目录浏览器 ---------- */
+
+  function isQrScopeMounted(scope) {
+    return scope === "settings" ? Boolean(dialogEl && dialogEl.open) : state.view === "setup";
+  }
+
+  function stopQrPoll() {
+    state.qrSessionId += 1;
+    if (state.qrTimer) {
+      clearTimeout(state.qrTimer);
+      state.qrTimer = null;
+    }
+    state.qrPolling = false;
+  }
+
+  async function startQrLogin(scope, appChannel = state.qrApp) {
+    stopQrPoll();
+    state.qrApp = appChannel || "alipaymini";
+    const sessionId = state.qrSessionId;
+    state.qrScope = scope;
+    state.qr = { loading: true, app: state.qrApp, statusText: "正在获取 115 登录二维码..." };
+    refreshQrSlot();
     try {
-      await api("/tasks/" + id + "/cancel", {});
-      toast(`已取消：${title}`, {
-        action: {
-          label: "撤销",
-          run: async () => {
-            try {
-              await api("/tasks/" + id + "/retry", {});
-              await refreshTasks();
-              if (state.page === "tasks") render();
-            } catch (e) {
-              toastError(e);
-            }
-          },
+      const tok = await api("/api/115/qr/start", { method: "POST", body: { app: state.qrApp } });
+      if (sessionId !== state.qrSessionId || !isQrScopeMounted(scope)) return;
+      state.qr = {
+        ...tok,
+        loading: false,
+        done: false,
+        expired: false,
+        statusText: "打开手机 115 App 扫一扫",
+      };
+      refreshQrSlot();
+      scheduleQrPoll(sessionId);
+    } catch (err) {
+      if (sessionId !== state.qrSessionId || !isQrScopeMounted(scope)) return;
+      state.qr = { error: err.message || "无法获取二维码" };
+      refreshQrSlot();
+    }
+  }
+
+  function scheduleQrPoll(sessionId) {
+    if (state.qrTimer) {
+      clearTimeout(state.qrTimer);
+      state.qrTimer = null;
+    }
+    if (sessionId !== state.qrSessionId || !isQrScopeMounted(state.qrScope)) return;
+    if (!state.qr || state.qr.done || state.qr.expired || state.qr.error) return;
+    state.qrTimer = setTimeout(() => pollQrOnce(sessionId), 1800);
+  }
+
+  async function pollQrOnce(sessionId) {
+    if (sessionId !== state.qrSessionId || !isQrScopeMounted(state.qrScope)) {
+      stopQrPoll();
+      return;
+    }
+    if (!state.qr || state.qr.done || state.qr.expired || state.qrPolling) return;
+    state.qrPolling = true;
+    const currentUid = state.qr.uid;
+    const rootInput = $("#qr-root-input") || $("#settings-root-input") || $("#setup-root-input");
+    const rootVal = (rootInput && rootInput.value.trim()) || state.data?.drive?.config?.root || "/Cue影音";
+    try {
+      const res = await api("/api/115/qr/poll", {
+        method: "POST",
+        body: {
+          uid: state.qr.uid,
+          time: state.qr.time,
+          sign: state.qr.sign,
+          app: state.qr.app,
+          root: rootVal,
         },
       });
-      await render();
-    } catch (e) {
-      restore();
-      toastError(e);
+      if (sessionId !== state.qrSessionId || !state.qr || state.qr.uid !== currentUid) {
+        state.qrPolling = false;
+        return;
+      }
+      if (res.state === "confirmed") {
+        stopQrPoll();
+        state.qr = { done: true, account: res.account, statusText: `已连上 115（${res.account}）` };
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        showToast(`已绑定 115（${res.account}）`);
+        if (state.qrScope === "settings" && dialogEl.open) {
+          renderSettingsDialog();
+        } else {
+          renderSetupView({ animate: false });
+        }
+        return;
+      }
+      if (res.state === "expired" || res.state === "cancelled") {
+        stopQrPoll();
+        state.qr.expired = true;
+        state.qr.statusText = res.message || "二维码已过期，请点击刷新";
+        refreshQrSlot();
+        return;
+      }
+      state.qr.statusText = res.message || "等待手机确认";
+      refreshQrSlot();
+      state.qrPolling = false;
+      scheduleQrPoll(sessionId);
+    } catch (err) {
+      state.qrPolling = false;
+      if (sessionId !== state.qrSessionId || !state.qr || state.qr.uid !== currentUid) return;
+      state.qr.statusText = err.message || "网络波动，继续等待扫码...";
+      refreshQrSlot();
+      scheduleQrPoll(sessionId);
     }
-    return;
   }
-  const uncertain = t?.status === "needs_review";
-  if (b.dataset.retry) {
-    const ok = await confirmDialog(
-      uncertain
-        ? {
-            title: "先在 CD2 里核对",
-            body: `提交时没有收到 CD2 的明确回复，这项任务可能已经在 CD2 里了。请打开 CD2 的离线下载列表确认没有《${esc(title)}》，再重新提交；否则会重复下载。`,
-            action: "已核对，重新提交",
-            trigger: b,
-          }
-        : { title: `重新提交《${title}》？`, body: "CD2 里这项任务失败了。请先在 CD2 中删除失败的任务，再重新提交，避免重复。", action: "重新提交", trigger: b },
-    );
-    if (!ok) return;
-  }
-  const restore = b.isConnected ? busy(b, "正在提交…") : () => {};
-  try {
-    await api("/tasks/" + id + "/retry", { confirm_not_submitted: uncertain });
-    toast(`已重新提交：${title}`);
-    await render();
-  } catch (e) {
-    restore();
-    toastError(e);
-  }
-}
 
-async function removeConnection(b) {
-  const c = state.connections.find((x) => x.id === b.dataset.delete);
-  if (!c) return;
-  const using = (state.subs || []).filter((s) => s.downloader_id === c.id);
-  const extra = using.length ? ` 豆瓣订阅「${esc(using.map((s) => s.name).join("」「"))}」在用这个连接，移除后需要在订阅里重新选择下载位置。` : "";
-  const ok = await confirmDialog({ title: `移除「${c.name}」？`, body: "已经存到 115 的文件不受影响。" + extra, action: "移除", danger: true, trigger: b });
-  if (!ok) return;
-  try {
-    await api("/connections/" + c.id, undefined, "DELETE");
-    delete state.testResults[c.id];
-    toast(`已移除连接：${c.name}`);
-    render();
-  } catch (e) {
-    toastError(e);
-  }
-}
+  function renderQrBlockHtml() {
+    const q = state.qr;
+    if (!q) return "";
+    if (q.loading) return `<div class="help">${esc(q.statusText)}</div>`;
+    if (q.error) {
+      return `
+        <div class="help error">${esc(q.error)}</div>
+        <div class="btn-row">
+          <button type="button" class="secondary btn-sm" data-action="qr-retry">重试获取二维码</button>
+        </div>
+      `;
+    }
+    if (q.done) return `<div class="help ok">${esc(q.statusText)}</div>`;
 
-async function syncSubscription(b) {
-  const id = b.dataset.sync;
-  const restore = busy(b, "正在同步…");
-  toast("正在读取豆瓣片单…");
-  const count = () => (state.watch || []).filter((i) => i.subscription_id === id).length;
-  const before = count();
-  try {
-    await api("/subscriptions/" + id + "/sync", {});
-    await render();
-    const added = count() - before;
-    toast(added > 0 ? `片单已同步，新增 ${added} 部` : "片单已同步，没有新增");
-  } catch (e) {
-    restore();
-    toastError(e);
-  }
-}
+    const channelOpts = QR_CHANNEL_OPTIONS.map(
+      (opt) => `<option value="${esc(opt.value)}" ${state.qrApp === opt.value ? "selected" : ""}>${esc(opt.label)}</option>`
+    ).join("");
 
-const ACTIONS = {
-  refresh: () => render(),
-  "refresh-tasks": async (b) => {
-    const restore = busy(b, "正在刷新…");
+    const expiredOverlay = q.expired
+      ? `
+        <button type="button" class="qr-expired-mask" data-action="qr-retry" aria-label="点击刷新二维码">
+          <span class="qr-expired-title">二维码已失效</span>
+          <span class="qr-expired-btn">点击刷新二维码</span>
+        </button>
+      `
+      : "";
+
+    return `
+      <div class="qr-panel">
+        <div class="qr-frame">
+          <img class="qr-img" src="${esc(q.image_url)}" alt="115 登录二维码" loading="lazy" decoding="async" />
+          ${expiredOverlay}
+        </div>
+        <div class="qr-info">
+          <div class="qr-status">${esc(q.statusText)}</div>
+          <div class="qr-channel-row">
+            <select id="qr-channel-select" class="select qr-channel-select" aria-label="115 登录通道">
+              ${channelOpts}
+            </select>
+          </div>
+          <div class="qr-hint">统一使用手机 115 App 扫一扫确认即可；默认小程序通道不会顶掉 NAS 上的网页或电视端会话。</div>
+          <div class="btn-row">
+            <button type="button" class="ghost btn-sm" data-action="qr-retry">刷新二维码</button>
+            <button type="button" class="text-link muted" data-action="qr-cancel">收起</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function refreshQrSlot() {
+    const slot = $("#qr-slot");
+    if (slot) slot.innerHTML = renderQrBlockHtml();
+  }
+
+  async function openFolderBrowser(scope, path = "/") {
+    const reqSeq = ++state.folderReqSeq;
+    state.folderBrowser = { scope, path, folders: [], loading: true, error: "" };
+    refreshFolderSlot();
     try {
-      await render();
-    } finally {
-      restore();
+      const res = await api(`/api/115/folders?path=${encodeURIComponent(path)}`);
+      if (reqSeq !== state.folderReqSeq) return;
+      state.folderBrowser = {
+        scope,
+        path: res.path || "/",
+        folders: res.folders || [],
+        loading: false,
+        error: "",
+      };
+    } catch (err) {
+      if (reqSeq !== state.folderReqSeq) return;
+      state.folderBrowser = {
+        scope,
+        path,
+        folders: [],
+        loading: false,
+        error: err.message || "无法读取目录",
+      };
     }
-  },
-  connection: (b) => connectionDialog(undefined, undefined, b),
-  "setup-drive": (b) => connectionDialog(undefined, "cd2", b),
-  "gateway-import": (b) => gatewayDialog(b),
-  import: (b) => importDialog(b),
-  subscription: (b) => subscriptionDialog(undefined, b),
-  export: (b) => exportMagnets(b),
-  more: () => {
-    const before = state.resultLimit;
-    state.resultLimit += 24;
-    paintResults({ animate: true, from: before });
-    const rows = $$("#result-list .result h3");
-    rows[before]?.focus({ preventScroll: true });
-  },
-  "cancel-search": () => cancelSearch(),
-  "clear-imported": () => {
-    state.imported = [];
-    paintResults();
-    $("#query")?.focus();
-  },
-  "back-subs": () => {
-    if (state.cameFromSubs) history.back();
-    else go(state.subsHash || "subscriptions");
-  },
-  "all-done": () => {
-    state.showAllDone = true;
-    render();
-  },
-  "clear-watch": () => {
-    state.subText = "";
-    $("#watch-filter").value = "";
-    paintWatch();
-    $("#watch-filter").focus();
-  },
-  "open-crumbs": () => {
-    state.crumbsOpen = true;
-    render();
-  },
-};
+    refreshFolderSlot();
+  }
 
-function paintWatch() {
-  const list = $("#watch-list");
-  if (list) list.innerHTML = watchListHTML();
-  const tabs = $("#watch-tabs");
-  if (tabs) {
-    const keep = focusKey(document.activeElement);
-    tabs.innerHTML = watchTabsHTML();
-    restoreFocus(keep);
+  function parentPath(p) {
+    const clean = (p || "/").replace(/\/+$/, "");
+    if (!clean || clean === "/") return "";
+    const idx = clean.lastIndexOf("/");
+    return idx <= 0 ? "/" : clean.slice(0, idx);
   }
-  const clear = $('[data-action="clear-watch"]');
-  if (clear) clear.hidden = !state.subText;
-}
 
-document.addEventListener("click", async (ev) => {
-  const el = ev.target.closest("button, a");
-  // 片库整行可点（按钮和链接保持各自行为）
-  if (!el) {
-    const row = ev.target.closest(".lib-row.folder");
-    if (row && !window.getSelection()?.toString()) $("a[data-folder]", row)?.click();
-    return;
+  function renderFolderBrowserHtml() {
+    const fb = state.folderBrowser;
+    if (!fb) return "";
+    if (fb.loading) return `<div class="folder-picker"><div class="help">正在读取 115 目录...</div></div>`;
+    if (fb.error) return `<div class="folder-picker"><div class="help error">${esc(fb.error)}</div></div>`;
+    const up = parentPath(fb.path);
+    const items = fb.folders
+      .map(
+        (f) => `
+        <li class="folder-item">
+          <button type="button" class="folder-name-btn" data-action="folder-enter" data-path="${esc(f.path)}">${esc(f.name)} ›</button>
+          <button type="button" class="text-link" data-action="folder-pick" data-path="${esc(f.path)}">选这里</button>
+        </li>`
+      )
+      .join("");
+    return `
+      <div class="folder-picker">
+        <div class="connected-bar">
+          <span class="help">当前目录：${esc(fb.path)}</span>
+          <div>
+            ${up ? `<button type="button" class="text-link" data-action="folder-enter" data-path="${esc(up)}">上一级</button>` : ""}
+            <button type="button" class="text-link" data-action="folder-pick" data-path="${esc(fb.path)}">选当前目录</button>
+            <button type="button" class="text-link muted" data-action="folder-close">关闭</button>
+          </div>
+        </div>
+        ${
+          items
+            ? `<ul class="folder-list">${items}</ul>`
+            : `<div class="help">此目录下暂无子文件夹，可点击“选当前目录”即刻保存，或在输入框填新路径后点保存自动创建。</div>`
+        }
+      </div>
+    `;
   }
-  if (el.tagName === "A") {
-    if (el.dataset.folder !== undefined) state.crumbsOpen = false;
-    return;
+
+  function refreshFolderSlot() {
+    const slot = $("#folder-slot");
+    if (slot) slot.innerHTML = renderFolderBrowserHtml();
   }
-  const b = el;
-  if (b.disabled) return;
-  const d = b.dataset;
-  if (b.id === "toast-action") {
-    const run = toast.action;
-    hideToast();
-    run?.();
-    return;
-  }
-  if (b.id === "toast-close") return hideToast();
-  if (d.close !== undefined) return closeDialog();
-  if (d.confirm !== undefined) {
-    const r = dialogResolve;
-    dialogResolve = null;
-    closeDialog();
-    return r?.(true);
-  }
-  if (d.nav) return go(d.nav);
-  try {
-    if (d.action && ACTIONS[d.action]) {
-      if (b.closest("#dialog") && d.action === "setup-drive") closeDialog();
-      return await ACTIONS[d.action](b);
+
+  /* ---------- 两步极简引导视图（仅当 URL 显式 #setup 或从高级设置进入） ---------- */
+
+  function renderSetupView({ animate = true } = {}) {
+    if (state.phys.rafId) {
+      cancelAnimationFrame(state.phys.rafId);
+      state.phys.rafId = 0;
     }
-    if (d.quality !== undefined) {
-      state.quality = d.quality;
-      state.resultLimit = 24;
-      return paintResults({ animate: true });
+    const d = state.data;
+    const doubanVal = d.douban ? d.douban.user_id : "";
+    const drive = d.drive;
+    const rootVal = drive?.config?.root || "/Cue影音";
+    const is115 = state.setupMode === "115";
+
+    const driveBlock = is115
+      ? drive
+        ? `
+          <div class="connected-bar">
+            <div class="connected-title">
+              <span class="status-dot ok" aria-hidden="true"></span>
+              <span>已连接 ${esc(drive.config?.account || drive.name)}</span>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="text-link" data-action="qr-start" data-scope="setup">重新扫码</button>
+              <button type="button" class="text-link danger" data-action="unbind-115">解绑 115</button>
+            </div>
+          </div>
+          <div class="stack">
+            <label class="field-label" for="setup-root-input">影片保存到 115 的哪个目录（飞牛影视或 Infuse 直接挂该目录）</label>
+            <div class="input-row">
+              <input id="setup-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Cue影音" />
+              <button type="button" class="ghost btn-sm" data-action="folder-browse" data-scope="setup">选择目录</button>
+            </div>
+          </div>
+          <div id="folder-slot">${state.folderBrowser?.scope === "setup" ? renderFolderBrowserHtml() : ""}</div>
+          <div id="qr-slot">${state.qrScope === "setup" ? renderQrBlockHtml() : ""}</div>
+        `
+        : `
+          <div class="step-desc">手机打开 115 App 扫一下码，自动把找到的 4K / 1080P 影片存进网盘目录，飞牛影视或 Infuse 就能直接看。</div>
+          <div class="input-row">
+            <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="默认保存目录：/Cue影音" aria-label="115 保存目录" />
+            <button type="button" class="primary" data-action="qr-start" data-scope="setup">扫码绑定 115</button>
+          </div>
+          <div id="qr-slot">${state.qrScope === "setup" ? renderQrBlockHtml() : ""}</div>
+        `
+      : `
+          <div class="step-desc">不需要 115 也不需要 NAS。搜片和豆瓣追更都会自动整理好高清磁力链，点一下直接复制或唤起本机下载器。</div>
+        `;
+
+    contentEl.innerHTML = `
+      <div class="setup-shell">
+        <div class="setup-head">
+          <h1>想看电影？Cue 一下就好</h1>
+          <p>最多配两步，在豆瓣点一下「想看」就能自动收高清片。</p>
+        </div>
+
+        <section class="step-block">
+          <div class="step-kicker">第 1 步 · 可选</div>
+          <h2 class="step-title">监测你的豆瓣想看</h2>
+          <p class="step-desc">支持粘贴豆瓣网页链接、手机豆瓣 App 分享整段文案、个性域名或数字 ID。</p>
+          <div class="input-row">
+            <input id="setup-douban-input" class="input" type="text" value="${esc(doubanVal)}" placeholder="粘贴豆瓣个人主页链接、App 分享文案或豆瓣 ID" aria-label="豆瓣主页链接或 ID" />
+          </div>
+          <p class="help">暂时不绑也可以，留空跳过，随时在右上角设置里补填。</p>
+        </section>
+
+        <section class="step-block">
+          <div class="step-kicker">第 2 步</div>
+          <h2 class="step-title">片子找到后放哪里</h2>
+          <p class="step-desc">有 115 网盘走全自动入库；没有网盘就走纯复制磁力模式，界面清爽无多余提示。</p>
+          <div class="segmented" role="tablist" aria-label="保存方式">
+            <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="setup-mode" data-mode="115">115 网盘全自动</button>
+            <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="setup-mode" data-mode="magnet">纯复制磁力</button>
+          </div>
+          <div class="mode-panel">${driveBlock}</div>
+        </section>
+
+        <div class="setup-footer">
+          <button type="button" class="text-link muted" data-action="setup-skip">返回海报舞台 ›</button>
+          <button type="button" class="primary" id="setup-finish-btn" data-action="setup-finish">${is115 ? (drive ? "完成并进入 Cue" : "扫码后点击完成") : "进入 Cue"}</button>
+        </div>
+      </div>
+    `;
+
+    renderTopbarAndDock();
+    AmbientField.transitionTo(PALETTES.dune2, 1000);
+    if (animate) {
+      contentEl.classList.remove("entering");
+      void contentEl.offsetWidth;
+      contentEl.classList.add("entering");
+      setTimeout(() => contentEl.classList.remove("entering"), 1150);
     }
-    if (d.filter) {
-      history.replaceState(null, "", "#subscriptions?filter=" + d.filter);
-      state.routeKey = state.pendingKey = location.hash.slice(1);
-      state.params = parseRoute().params;
-      return paintWatch();
+  }
+
+  /* ---------- 设置弹窗 ---------- */
+
+  function openSettingsDialog({ openAdvanced = false, focusDouban = false } = {}) {
+    stopQrPoll();
+    state.qr = null;
+    state.folderReqSeq += 1;
+    state.folderBrowser = null;
+    state.settingsMode = state.data?.mode || "magnet";
+    renderSettingsDialog({ openAdvanced });
+    if (!dialogEl.open) {
+      dialogEl.classList.remove("closing");
+      dialogEl.showModal();
+      pushOverlayHistory(state.drawerMode ? state.overlayDepth + 1 : 1);
     }
-    if (d.path) return copyText(d.path, "已复制路径");
-    if (d.copy) {
-      const restore = busy(b, "正在获取…");
+    syncOverlayBackdropState();
+    if (focusDouban) {
+      const inp = $("#settings-douban-input");
+      if (inp) inp.focus();
+    }
+  }
+
+  function closeDialog({ fromPopstate = false } = {}) {
+    stopQrPoll();
+    state.qr = null;
+    state.folderReqSeq += 1;
+    state.folderBrowser = null;
+    if (!dialogEl.open) return;
+    if (!fromPopstate) {
+      const targetDepth = state.drawerMode ? (state.returnToSheet ? 2 : 1) : 0;
+      popOverlayHistoryTo(targetDepth);
+    }
+    dialogEl.classList.add("closing");
+    setTimeout(() => {
+      dialogEl.classList.remove("closing");
+      if (dialogEl.open) dialogEl.close();
+      syncOverlayBackdropState();
+    }, 270);
+  }
+
+  function renderSettingsDialog({ openAdvanced = false } = {}) {
+    const d = state.data;
+    const sub = d.douban;
+    const drive = d.drive;
+    const is115 = state.settingsMode === "115";
+    const rootVal = drive?.config?.root || "/Cue影音";
+    const sources = (d.connections || []).filter((c) => c.kind !== "p115" && c.kind !== "cd2");
+    const cd2s = (d.connections || []).filter((c) => c.kind === "cd2");
+    const baselineCount = (d.watchlist || []).filter(
+      (w) => w.status === "baseline" || w.status === "needs_review"
+    ).length;
+
+    const modeSection = is115
+      ? drive
+        ? `
+          <div class="mode-panel">
+            <div class="connected-bar">
+              <div class="connected-title">
+                <span class="status-dot ok" aria-hidden="true"></span>
+                <span>已连接 · ${esc(drive.config?.account || drive.name)}</span>
+              </div>
+              <div class="row-actions">
+                <button type="button" class="text-link" data-action="qr-start" data-scope="settings">换号重扫</button>
+                ${drive.kind === "p115" ? `<button type="button" class="text-link danger" data-action="unbind-115">退出 / 解绑 115</button>` : ""}
+              </div>
+            </div>
+            <div class="stack">
+              <label class="field-label" for="settings-root-input">保存目录（选目录点“选这里”会自动保存）</label>
+              <div class="input-row">
+                <input id="settings-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Cue影音" />
+                <button type="button" class="ghost btn-sm" data-action="folder-browse" data-scope="settings">浏览目录</button>
+                <button type="button" class="primary btn-sm" data-action="save-folder">保存目录</button>
+              </div>
+            </div>
+            <div id="folder-slot">${state.folderBrowser?.scope === "settings" ? renderFolderBrowserHtml() : ""}</div>
+            <div id="qr-slot">${state.qrScope === "settings" ? renderQrBlockHtml() : ""}</div>
+          </div>
+        `
+        : `
+          <div class="mode-panel">
+            <p class="step-desc">扫码直连 115 网盘，搜片和豆瓣想看自动离线入库，不需要装 CloudDrive2。</p>
+            <div class="input-row">
+              <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Cue影音" aria-label="115 保存目录" />
+              <button type="button" class="primary btn-sm" data-action="qr-start" data-scope="settings">扫码绑定 115</button>
+            </div>
+            <div id="qr-slot">${state.qrScope === "settings" ? renderQrBlockHtml() : ""}</div>
+          </div>
+        `
+      : `
+          <div class="mode-panel">
+            <p class="step-desc">纯复制磁力模式：不依赖 115 和 NAS，搜片和豆瓣监测都只提取高清磁力链，一键复制或唤起本机下载器。</p>
+            ${
+              d.mode === "magnet"
+                ? `<button type="button" class="ghost btn-sm" disabled>当前已是此模式</button>`
+                : `<button type="button" class="primary btn-sm" data-action="apply-magnet-mode">切换为纯复制磁力</button>`
+            }
+          </div>
+        `;
+
+    const sourceListHtml = sources.length
+      ? sources
+          .map(
+            (s) => `
+          <li class="row-item">
+            <div class="row-main">
+              <div class="row-title">${esc(s.name)}</div>
+              <div class="row-sub"><span>${esc(s.kind.toUpperCase())}</span><span>·</span><span>${esc(s.config?.url || "")}</span></div>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="text-link" data-action="test-conn" data-cid="${esc(s.id)}">测试</button>
+              <button type="button" class="text-link danger" data-action="del-conn" data-cid="${esc(s.id)}">删除</button>
+            </div>
+          </li>`
+          )
+          .join("")
+      : `<div class="help">${d.has_source ? "当前已内置公开云端片源网关（开箱即用）；你也可以在下方添加私有片源接口。" : "还没有配置片源接口。"}</div>`;
+
+    const cd2ListHtml = cd2s
+      .map(
+        (c) => `
+        <li class="row-item">
+          <div class="row-main">
+            <div class="row-title">${esc(c.name)}</div>
+            <div class="row-sub"><span>${esc(c.config?.url || "")}</span><span>·</span><span>${esc(c.config?.root || "/")}</span></div>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="text-link" data-action="test-conn" data-cid="${esc(c.id)}">测试</button>
+            <button type="button" class="text-link danger" data-action="del-conn" data-cid="${esc(c.id)}">删除</button>
+          </div>
+        </li>`
+      )
+      .join("");
+
+    const baselineNoticeHtml =
+      sub && baselineCount > 0
+        ? `
+          <div class="sub-block" style="margin-top: 10px;">
+            <p class="help" style="margin-top: 0;">为避免首次绑定把旧片一次性塞满队列，绑定前已有的 <strong>${baselineCount}</strong> 部“既往想看”默认不自动下载；之后新点“想看”的影片会自动追更。</p>
+            <div class="btn-row">
+              <button type="button" class="secondary btn-sm" data-action="watch-all-baseline">将既往想看也纳入自动追更 (${baselineCount})</button>
+            </div>
+          </div>
+        `
+        : "";
+
+    dialogContent.innerHTML = `
+      <div class="dialog-head">
+        <h2 class="dialog-title" id="dialog-title">Cue 设置</h2>
+        <button type="button" class="icon-close" data-action="close-dialog" aria-label="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <section class="setting-group">
+          <div class="setting-head">
+            <h3 class="setting-title">1. 豆瓣监测${sub ? `（${esc(doubanDisplayName(sub))}）` : ""}</h3>
+            ${sub ? `<button type="button" class="text-link danger" data-action="unbind-douban">取消绑定</button>` : ""}
+          </div>
+          <form id="settings-douban-form" class="stack">
+            <input
+              id="settings-douban-input"
+              class="input"
+              type="text"
+              value="${esc(sub ? sub.user_id : "")}"
+              placeholder="粘贴豆瓣主页链接、手机豆瓣 App 分享文案或豆瓣 ID"
+              aria-label="豆瓣主页链接或 ID"
+            />
+            <label class="toggle-row">
+              <input id="settings-douban-enabled" type="checkbox" ${!sub || sub.enabled ? "checked" : ""} />
+              <span>开启自动监测新标记的“想看”影片</span>
+            </label>
+            <div class="btn-row">
+              <button type="submit" id="settings-douban-submit" class="primary btn-sm">保存并同步</button>
+              <span class="help">${sub ? `${formatRelativeTime(sub.last_poll)}${sub.message ? ` · ${sub.message}` : ""}` : "支持网页链接、App 分享短链与带点号个性域名"}</span>
+            </div>
+          </form>
+          ${baselineNoticeHtml}
+        </section>
+
+        <section class="setting-group">
+          <div class="setting-head">
+            <h3 class="setting-title">2. 影片去向</h3>
+          </div>
+          <div class="segmented" role="tablist" aria-label="影片去向">
+            <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="settings-mode" data-mode="115">115 网盘全自动</button>
+            <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="settings-mode" data-mode="magnet">纯复制磁力</button>
+          </div>
+          ${modeSection}
+        </section>
+
+        <details class="advanced-drawer" ${openAdvanced ? "open" : ""}>
+          <summary>高级设置与 AI 排障</summary>
+          <div class="advanced-body">
+            <div class="sub-block">
+              <h4>片源接口</h4>
+              <ul class="row-list">${sourceListHtml}</ul>
+              <form id="add-source-form" class="stack">
+                <label class="field-label" for="src-kind">新增自定义片源</label>
+                <select id="src-kind" class="select">
+                  <option value="gateway">云端搜索网关（推荐）</option>
+                  <option value="alist">AList / OpenList</option>
+                  <option value="json">JSON 订阅清单</option>
+                </select>
+                <input id="src-name" class="input" type="text" placeholder="名称，例如 我的片源" />
+                <input id="src-url" class="input" type="url" placeholder="https://..." required />
+                <input id="src-token" class="input" type="password" placeholder="访问令牌（可选）" />
+                <div class="btn-row">
+                  <button type="submit" class="primary btn-sm">保存片源</button>
+                  <label class="ghost btn-sm" for="import-client-json">导入 client.json</label>
+                  <input id="import-client-json" type="file" accept=".json,application/json" hidden />
+                </div>
+              </form>
+            </div>
+
+            <div class="sub-block">
+              <h4>手动提交磁力链</h4>
+              <form id="manual-import-form" class="stack">
+                <input id="imp-title" class="input" type="text" placeholder="片名，例如 沙丘 2 2024" required />
+                <input id="imp-magnet" class="input" type="text" placeholder="magnet:?xt=urn:btih:..." required />
+                <div class="btn-row">
+                  <button type="submit" class="ghost btn-sm">${d.mode === "115" && d.has_115 ? "存到 115" : "保存到本地列表"}</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="sub-block">
+              <h4>旧版 CloudDrive2（CD2）兼容</h4>
+              ${cd2ListHtml ? `<ul class="row-list">${cd2ListHtml}</ul>` : `<p class="help">普通用户直接用上方 115 扫码即可，无需配置 CD2。</p>`}
+              <form id="add-cd2-form" class="stack">
+                <input id="cd2-url" class="input" type="url" placeholder="http://192.168.x.x:19798" required />
+                <input id="cd2-root" class="input" type="text" placeholder="/115open/电影" required />
+                <input id="cd2-token" class="input" type="password" placeholder="CD2 API Token（可选）" />
+                <div class="btn-row">
+                  <button type="submit" class="ghost btn-sm">保存 CD2 连接</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="sub-block">
+              <h4>排障与引导</h4>
+              <p class="help">遇到报错点下方按钮复制脱敏诊断信息直接发给 AI 即可快速定位。</p>
+              <div class="btn-row">
+                <button type="button" class="secondary btn-sm" data-action="copy-diag">复制诊断给 AI</button>
+                <button type="button" class="text-link muted" data-action="reopen-setup">打开两步设置向导 ›</button>
+              </div>
+            </div>
+          </div>
+        </details>
+      </div>
+    `;
+  }
+
+  /* ---------- 核心业务流程 ---------- */
+
+  function refreshLiveSurfaces() {
+    syncMineDefaultIndexIfNeeded();
+    renderTopbarAndDock();
+    if (state.view === "home") {
+      const hasTrack = Boolean($("#cf-track"));
+      const wantEmptyMine = activeDeckKey() === "mine" && buildMineDeck().length === 0;
+      if ((wantEmptyMine && hasTrack) || (!wantEmptyMine && !hasTrack)) {
+        renderHomeView({ animate: false, choreo: "done" });
+      } else {
+        const subEl = $("#hero-sub");
+        if (subEl) subEl.textContent = computeHeroSubtitle();
+        renderStageFrame();
+      }
+    }
+    if (state.drawerMode === "search") {
+      updateDrawerHtmlPreservingScroll(renderSearchDrawerHtml(false));
+    } else if (state.drawerMode === "sheet") {
+      updateDrawerHtmlPreservingScroll(renderSheetDrawerHtml(false));
+    }
+  }
+
+  async function loadState({ silent = false } = {}) {
+    const data = await api("/api/cue/state");
+    const fp = computeFingerprint(data);
+    const changed = fp !== state.lastFingerprint;
+    state.data = data;
+    state.lastFingerprint = fp;
+    if (!state.cachedDiagText || changed) {
+      refreshDiagnosticsSnapshot();
+    }
+    if (!silent) {
+      state.setupMode = data.has_115 ? "115" : data.mode || "magnet";
+      // 开箱第 0 秒直达满血 3D Cover Flow 海报舞台，仅当 URL 显式带 #setup 才进向导页
+      const wantSetup = window.location.hash === "#setup";
+      state.view = wantSetup ? "setup" : "home";
+      if (state.view === "setup") {
+        renderSetupView({ animate: true });
+      } else {
+        renderHomeView({ animate: true, choreo: "intro" });
+      }
+    } else if (changed && !dialogEl.open) {
+      refreshLiveSurfaces();
+    }
+  }
+
+  async function runSearch(query) {
+    const q = (query || "").trim();
+    if (!q) return;
+    if (state.searchAbort) {
+      state.searchAbort.abort();
+    }
+    const controller = new AbortController();
+    state.searchAbort = controller;
+    const seq = ++state.searchSeq;
+    state.query = q;
+    state.searching = true;
+    state.filterRes = "all";
+    openSearchDrawer(false);
+
+    try {
+      const res = await api(`/api/search?q=${encodeURIComponent(q)}`, { signal: controller.signal });
+      if (seq !== state.searchSeq) return;
+      state.searchAbort = null;
+      state.searching = false;
+      state.searchResults = res;
+      for (const it of res?.items || []) {
+        if (it?.magnet && String(it.magnet).startsWith("magnet:?")) {
+          if (it.id) state.magnetCache.set(it.id, it.magnet);
+          if (!it.info_hash) {
+            const h = extractMagnetHash(it.magnet);
+            if (h) it.info_hash = h;
+          }
+        }
+      }
+      if (state.drawerMode === "search") {
+        drawerContent.innerHTML = renderSearchDrawerHtml(true);
+      }
+      prewarmVisibleSearchMagnets(seq);
+    } catch (err) {
+      if (seq !== state.searchSeq || err?.name === "AbortError") return;
+      state.searchAbort = null;
+      state.searching = false;
+      state.searchResults = {
+        items: [],
+        errors: [{ source: "搜索", message: sanitizeUserErrorMessage(err, "搜索失败，请检查网络连接") }],
+      };
+      if (state.drawerMode === "search") {
+        drawerContent.innerHTML = renderSearchDrawerHtml(false);
+      }
+    }
+  }
+
+  function getCachedMagnetSync(rid) {
+    if (!rid) return "";
+    const cached = state.magnetCache.get(rid);
+    if (cached && cached.startsWith("magnet:?")) return cached;
+    const items = state.searchResults?.items || [];
+    const hit = items.find((x) => x.id === rid);
+    if (hit && hit.magnet && String(hit.magnet).startsWith("magnet:?")) {
+      state.magnetCache.set(rid, hit.magnet);
+      return hit.magnet;
+    }
+    return "";
+  }
+
+  function syncResolvedMagnetToDom(rid, magnet) {
+    if (!rid || !magnet || !drawerContent) return;
+    const btns = drawerContent.querySelectorAll(`[data-rid="${CSS.escape(rid)}"]`);
+    for (const b of btns) {
+      b.dataset.magnet = magnet;
+      if (b.dataset.waitCopy === "1") {
+        delete b.dataset.waitCopy;
+        markButtonReadyToCopy(b, magnet);
+      }
+    }
+  }
+
+  function resolveResourceMagnet(rid) {
+    const syncHit = getCachedMagnetSync(rid);
+    if (syncHit) return Promise.resolve(syncHit);
+    if (state.magnetInflight.has(rid)) return state.magnetInflight.get(rid);
+    const p = api(`/api/resources/${encodeURIComponent(rid)}/resolve`, { method: "POST" })
+      .then((res) => {
+        const mag = res?.magnet || "";
+        if (mag && mag.startsWith("magnet:?")) {
+          state.magnetCache.set(rid, mag);
+          const h = res?.info_hash || extractMagnetHash(mag);
+          const items = state.searchResults?.items || [];
+          const hit = items.find((x) => x.id === rid);
+          if (hit) {
+            hit.magnet = mag;
+            if (h) hit.info_hash = h;
+          }
+          syncResolvedMagnetToDom(rid, mag);
+        }
+        return mag;
+      })
+      .finally(() => {
+        state.magnetInflight.delete(rid);
+      });
+    state.magnetInflight.set(rid, p);
+    return p;
+  }
+
+  function prewarmVisibleSearchMagnets(seq = state.searchSeq) {
+    const { filtered } = getProcessedSearchItems();
+    if (!filtered.length) return;
+    const queue = [];
+    for (const it of filtered) {
+      if (it.id && !getCachedMagnetSync(it.id)) {
+        queue.push(it.id);
+        if (queue.length >= 16) break;
+      }
+    }
+    let idx = 0;
+    const concurrency = Math.min(5, queue.length);
+    for (let w = 0; w < concurrency; w++) {
+      (async () => {
+        while (idx < queue.length && seq === state.searchSeq && state.drawerMode === "search") {
+          const rid = queue[idx++];
+          try {
+            await resolveResourceMagnet(rid);
+          } catch {
+            // 静默忽略单条预热失败
+          }
+        }
+      })();
+    }
+  }
+
+  function buildFallbackDiagText() {
+    const d = state.data || {};
+    const payload = {
+      app: "Cue",
+      version: d.version || "",
+      mode: d.mode || "",
+      has_115: Boolean(d.has_115),
+      subscriptions: d.douban ? 1 : 0,
+      watchlist_count: (d.watchlist || []).length,
+      tasks_count: (d.tasks || []).length,
+      worker: d.worker || {},
+    };
+    return (
+      "我在使用 Cue 时遇到问题，以下是自动导出的脱敏诊断信息（不含密码和令牌），请帮我分析原因并给出解决步骤：\n\n" +
+      JSON.stringify(payload, null, 2)
+    );
+  }
+
+  function refreshDiagnosticsSnapshot() {
+    api("/api/diagnostics")
+      .then((diag) => {
+        if (diag) {
+          state.cachedDiagText =
+            "我在使用 Cue 时遇到问题，以下是自动导出的脱敏诊断信息（不含密码和令牌），请帮我分析原因并给出解决步骤：\n\n" +
+            JSON.stringify(diag, null, 2);
+        }
+      })
+      .catch(() => {});
+  }
+
+  function copyDiagnosticsSync(triggerBtn = null) {
+    const text = state.cachedDiagText || buildFallbackDiagText();
+    copySyncNow(text, "已复制脱敏诊断信息，直接发给 AI 即可", triggerBtn);
+    refreshDiagnosticsSnapshot();
+  }
+
+  async function finishSetup() {
+    const finishBtn = $("#setup-finish-btn");
+    const origText = finishBtn ? finishBtn.textContent : "";
+    const doubanInput = ($("#setup-douban-input")?.value || "").trim();
+    if (doubanInput) {
+      if (finishBtn) finishBtn.textContent = "正在同步豆瓣…";
       try {
-        await copyText(
-          api("/resources/" + d.copy + "/resolve", {}).then((r) => r.magnet),
-          "已复制磁力链接",
+        const res = await api("/api/cue/douban", { method: "POST", body: { input: doubanInput, enabled: true } });
+        if (res?.sync_error) {
+          showToast(`豆瓣同步失败：${res.sync_error}`);
+          if (finishBtn) finishBtn.textContent = origText;
+          return;
+        }
+      } catch (err) {
+        showToast(err.message || "豆瓣配置有误");
+        if (finishBtn) finishBtn.textContent = origText;
+        return;
+      }
+    }
+    if (state.setupMode === "115") {
+      if (!state.data?.has_115) {
+        showToast("请先点上方“扫码绑定 115”，或切到“纯复制磁力”模式");
+        if (finishBtn) finishBtn.textContent = origText;
+        return;
+      }
+      const rootInput = ($("#setup-root-input")?.value || "").trim();
+      if (rootInput && rootInput !== state.data?.drive?.config?.root) {
+        try {
+          await api("/api/115/folder", { method: "POST", body: { root: rootInput, create: false } });
+        } catch (err) {
+          showToast(err.message || "目录保存失败");
+          if (finishBtn) finishBtn.textContent = origText;
+          return;
+        }
+      }
+      await api("/api/cue/mode", { method: "POST", body: { mode: "115", setup_done: true } });
+    } else {
+      await api("/api/cue/mode", { method: "POST", body: { mode: "magnet", setup_done: true } });
+    }
+    stopQrPoll();
+    state.qr = null;
+    state.folderBrowser = null;
+    if (window.location.hash === "#setup") {
+      history.replaceState(null, "", "#home");
+    }
+    await loadState({ silent: false });
+    showToast("配置已保存");
+  }
+
+  function syncSearchInputDecor() {
+    if (!searchInput) return;
+    if (searchClear) searchClear.hidden = !searchInput.value;
+  }
+
+  /* ---------- 全局事件代理 ---------- */
+
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-action]");
+    if (!btn) return;
+    const action = btn.dataset.action;
+
+    try {
+      if (action === "cue-center") {
+        cueCenterFilm();
+      } else if (action === "switch-deck") {
+        const nextDeck = btn.dataset.deck;
+        if (state.deck !== nextDeck) {
+          const curItems = currentDeckItems();
+          if (curItems.length > 0) {
+            state.savedPosByDeck[activeDeckKey()] = wrapIndex(Math.round(state.phys.pos), curItems.length);
+          }
+          state.deck = nextDeck;
+          closeDrawer();
+          const nextItems = currentDeckItems();
+          if (nextDeck === "mine" && nextItems.length === 0) {
+            renderHomeView({ animate: true, choreo: "switch" });
+            return;
+          }
+          const hasTrack = Boolean($("#cf-track"));
+          if (!hasTrack) {
+            renderHomeView({ animate: true, choreo: "switch" });
+            return;
+          }
+          renderTopbarAndDock();
+          const subEl = $("#hero-sub");
+          if (subEl) subEl.textContent = computeHeroSubtitle();
+
+          const fallbackIdx = defaultDeckIndex(nextItems.length);
+          const savedIdx = state.savedPosByDeck[activeDeckKey()];
+          const startIdx = wrapIndex(savedIdx !== undefined ? savedIdx : fallbackIdx, nextItems.length);
+          startChoreography("switch", startIdx);
+        }
+      } else if (action === "close-drawer") {
+        closeDrawer();
+      } else if (action === "back-to-sheet") {
+        restoreSheetFromSearch();
+      } else if (action === "retry-search") {
+        if (state.query) await runSearch(state.query);
+      } else if (action === "open-sheet") {
+        openSheetDrawer(btn.dataset.tab || "watchlist");
+      } else if (action === "sheet-tab") {
+        state.sheetTab = btn.dataset.tab || "watchlist";
+        drawerContent.innerHTML = renderSheetDrawerHtml(true);
+      } else if (action === "focus-on-stage") {
+        const key = btn.dataset.key || "";
+        const wlId = btn.dataset.wlId || "";
+        const cleanTitle = btn.dataset.clean || "";
+        const mine = buildMineDeck();
+        const idx = mine.findIndex(
+          (x) =>
+            x.key === key ||
+            (wlId && x.wlId === wlId) ||
+            (cleanTitle && x.cleanKey === cleanTitle)
         );
-      } finally {
-        restore();
+        if (idx >= 0) {
+          const switchedDeck = state.deck !== "mine" || !$("#cf-track");
+          state.deck = "mine";
+          state.savedPosByDeck.mine = idx;
+          closeDrawer();
+          if (switchedDeck) {
+            renderHomeView({ animate: true, choreo: "switch" });
+          } else {
+            renderTopbarAndDock();
+            const subEl = $("#hero-sub");
+            if (subEl) subEl.textContent = computeHeroSubtitle();
+            const len = mine.length;
+            if (len >= 8) {
+              // 按模 len 最短圆周距离滑过去，绝不狂甩 200 张卡
+              const baseRound = Math.round(state.phys.pos);
+              const curMod = wrapIndex(baseRound, len);
+              let delta = idx - curMod;
+              if (delta > len / 2) delta -= len;
+              else if (delta < -len / 2) delta += len;
+              state.phys.target = baseRound + delta;
+            } else {
+              state.phys.target = clampTargetIfNonCircular(idx);
+            }
+            wakePhysics();
+          }
+        }
+      } else if (action === "watch-item") {
+        btn.disabled = true;
+        btn.textContent = "开启中…";
+        try {
+          await api(`/api/watchlist/${encodeURIComponent(btn.dataset.wid)}/watch`, { method: "POST" });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          showToast("已开启自动追更，正在后台检索高清片源");
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
+      } else if (action === "watch-all-baseline") {
+        btn.disabled = true;
+        const old = btn.textContent;
+        btn.textContent = "正在开启…";
+        try {
+          const r = await api("/api/watchlist/watch-all", { method: "POST" });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          if (dialogEl.open) renderSettingsDialog();
+          showToast(`已将 ${r.updated || 0} 部既往想看纳入自动追更`);
+        } finally {
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = old;
+          }
+        }
+      } else if (action === "top-douban") {
+        if (!state.data?.douban) {
+          openSettingsDialog({ focusDouban: true });
+        } else {
+          btn.disabled = true;
+          const origText = btn.textContent;
+          btn.textContent = "同步中…";
+          try {
+            await api(`/api/subscriptions/${encodeURIComponent(state.data.douban.id)}/sync`, { method: "POST" });
+            await loadState({ silent: true });
+            refreshLiveSurfaces();
+            showToast("豆瓣想看已同步");
+          } finally {
+            btn.disabled = false;
+            btn.textContent = origText;
+          }
+        }
+      } else if (action === "setup-mode") {
+        stopQrPoll();
+        state.qr = null;
+        state.folderReqSeq += 1;
+        state.folderBrowser = null;
+        state.setupMode = btn.dataset.mode;
+        renderSetupView({ animate: false });
+      } else if (action === "setup-finish") {
+        btn.disabled = true;
+        try {
+          await finishSetup();
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
+      } else if (action === "setup-skip") {
+        if (window.location.hash === "#setup") history.replaceState(null, "", "#home");
+        await loadState({ silent: false });
+      } else if (action === "qr-start") {
+        await startQrLogin(btn.dataset.scope || "settings", state.qrApp);
+      } else if (action === "qr-retry") {
+        await startQrLogin(state.qrScope || "settings", state.qrApp);
+      } else if (action === "qr-cancel") {
+        stopQrPoll();
+        state.qr = null;
+        refreshQrSlot();
+      } else if (action === "unbind-115") {
+        btn.disabled = true;
+        try {
+          await api("/api/cue/115", { method: "DELETE" });
+          stopQrPoll();
+          state.qr = null;
+          state.folderBrowser = null;
+          await loadState({ silent: true });
+          state.settingsMode = state.data?.mode || "magnet";
+          refreshLiveSurfaces();
+          if (dialogEl.open) renderSettingsDialog();
+          else if (state.view === "setup") renderSetupView({ animate: false });
+          showToast("已解绑 115 网盘，自动切回纯复制磁力模式");
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
+      } else if (action === "folder-browse") {
+        await openFolderBrowser(btn.dataset.scope || "settings", "/");
+      } else if (action === "folder-enter") {
+        await openFolderBrowser(state.folderBrowser?.scope || "settings", btn.dataset.path || "/");
+      } else if (action === "folder-pick") {
+        const picked = btn.dataset.path || "/Cue影音";
+        const scope = state.folderBrowser?.scope || "settings";
+        const inp = scope === "setup" ? $("#setup-root-input") : $("#settings-root-input");
+        if (inp) inp.value = picked;
+        state.folderReqSeq += 1;
+        state.folderBrowser = null;
+        refreshFolderSlot();
+        if (state.data?.has_115) {
+          await api("/api/115/folder", { method: "POST", body: { root: picked, create: false } });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          if (dialogEl.open) renderSettingsDialog();
+          showToast(`已切换保存目录至 ${picked}`);
+        } else {
+          showToast(`已选择目录 ${picked}`);
+        }
+      } else if (action === "folder-close") {
+        state.folderReqSeq += 1;
+        state.folderBrowser = null;
+        refreshFolderSlot();
+      } else if (action === "save-folder") {
+        const root = ($("#settings-root-input")?.value || "").trim();
+        if (!root) return;
+        btn.disabled = true;
+        try {
+          await api("/api/115/folder", { method: "POST", body: { root, create: true } });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          showToast(`已切换保存目录至 ${root}`);
+          renderSettingsDialog();
+        } finally {
+          btn.disabled = false;
+        }
+      } else if (action === "settings-mode") {
+        stopQrPoll();
+        state.qr = null;
+        state.folderReqSeq += 1;
+        state.folderBrowser = null;
+        state.settingsMode = btn.dataset.mode;
+        if (state.settingsMode === "115" && state.data?.has_115 && state.data?.mode !== "115") {
+          await api("/api/cue/mode", { method: "POST", body: { mode: "115", setup_done: true } });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          showToast("已切换为 115 自动入库模式");
+        } else if (state.settingsMode === "magnet" && state.data?.mode !== "magnet") {
+          await api("/api/cue/mode", { method: "POST", body: { mode: "magnet", setup_done: true } });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          showToast("已切换为纯复制磁力模式");
+        }
+        renderSettingsDialog();
+      } else if (action === "apply-magnet-mode") {
+        await api("/api/cue/mode", { method: "POST", body: { mode: "magnet", setup_done: true } });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        renderSettingsDialog();
+        showToast("已切换为纯复制磁力模式");
+      } else if (action === "unbind-douban") {
+        await api("/api/cue/douban", { method: "DELETE" });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        renderSettingsDialog();
+        showToast("已取消豆瓣监测");
+      } else if (action === "close-dialog") {
+        closeDialog();
+      } else if (action === "open-settings-douban") {
+        closeDrawer();
+        openSettingsDialog({ focusDouban: true });
+      } else if (action === "open-settings-advanced") {
+        closeDrawer();
+        openSettingsDialog({ openAdvanced: true });
+      } else if (action === "open-115-bind") {
+        closeDrawer();
+        openSettingsDialog();
+        state.settingsMode = "115";
+        renderSettingsDialog();
+      } else if (action === "reopen-setup") {
+        closeDialog();
+        closeDrawer();
+        contentEl.classList.add("view-fading");
+        setTimeout(() => {
+          contentEl.classList.remove("view-fading");
+          state.view = "setup";
+          state.setupMode = state.data?.has_115 ? "115" : state.data?.mode || "115";
+          renderSetupView({ animate: true });
+        }, 200);
+      } else if (action === "copy-diag") {
+        copyDiagnosticsSync(btn);
+      } else if (action === "filter-res") {
+        state.filterRes = btn.dataset.res;
+        if (state.drawerMode === "search") {
+          drawerContent.innerHTML = renderSearchDrawerHtml(true);
+          prewarmVisibleSearchMagnets(state.searchSeq);
+        }
+      } else if (action === "save-115") {
+        const rid = btn.dataset.rid;
+        btn.disabled = true;
+        const oldText = btn.textContent;
+        btn.textContent = "提交中…";
+        try {
+          const task = await api("/api/tasks", { method: "POST", body: { resource_id: rid } });
+          if (task?.id && rid) {
+            state.taskByRid.set(rid, task.id);
+            const hit = (state.searchResults?.items || []).find((x) => x.id === rid);
+            if (hit && task.info_hash) hit.info_hash = task.info_hash;
+          }
+          // 局部原地立即变更为“正在存 115”，零滚动跳动
+          if (btn.isConnected) {
+            const badgeEl = document.createElement("span");
+            badgeEl.className = "badge blue num";
+            badgeEl.textContent = "正在存 115";
+            btn.replaceWith(badgeEl);
+          }
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          showToast("已提交到 115 离线下载");
+        } catch (err) {
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = oldText;
+          }
+          showToast(sanitizeUserErrorMessage(err, "提交 115 失败"));
+        }
+      } else if (action === "copy-magnet") {
+        const rid = btn.dataset.rid;
+        const readyMag = btn.dataset.magnet || getCachedMagnetSync(rid);
+        if (readyMag && readyMag.startsWith("magnet:?")) {
+          copySyncNow(readyMag, "已复制磁力链", btn);
+          return;
+        }
+        if (
+          window.isSecureContext &&
+          navigator.clipboard &&
+          typeof navigator.clipboard.write === "function" &&
+          typeof window.ClipboardItem === "function"
+        ) {
+          btn.disabled = true;
+          const orig = btn.dataset.origLabel || "复制磁力";
+          btn.dataset.origLabel = orig;
+          btn.textContent = "获取中…";
+          try {
+            const blobPromise = resolveResourceMagnet(rid).then((mag) => {
+              if (!mag || !mag.startsWith("magnet:?")) throw new Error("无效的磁力链");
+              return new Blob([mag], { type: "text/plain" });
+            });
+            await navigator.clipboard.write([new window.ClipboardItem({ "text/plain": blobPromise })]);
+            btn.disabled = false;
+            flashCopiedButton(btn, orig);
+            showToast("已复制磁力链");
+          } catch (err) {
+            btn.disabled = false;
+            let lateMag = getCachedMagnetSync(rid);
+            if (!lateMag && state.magnetInflight.has(rid)) {
+              try {
+                lateMag = await state.magnetInflight.get(rid);
+              } catch {
+                lateMag = "";
+              }
+            }
+            if (lateMag && lateMag.startsWith("magnet:?")) {
+              if (execCopyFallback(lateMag)) {
+                flashCopiedButton(btn, orig);
+                showToast("已复制磁力链");
+              } else {
+                markButtonReadyToCopy(btn, lateMag);
+                showToast("磁力已就绪，再点一下即可复制");
+              }
+            } else {
+              btn.textContent = orig;
+              showToast(sanitizeUserErrorMessage(err, "获取磁力链失败，请稍后重试"));
+            }
+          }
+          return;
+        }
+        btn.disabled = true;
+        btn.dataset.waitCopy = "1";
+        btn.textContent = "获取中…";
+        try {
+          const magnet = await resolveResourceMagnet(rid);
+          btn.disabled = false;
+          delete btn.dataset.waitCopy;
+          if (execCopyFallback(magnet)) {
+            flashCopiedButton(btn, "复制磁力");
+            showToast("已复制磁力链");
+          } else {
+            markButtonReadyToCopy(btn, magnet);
+            showToast("磁力已就绪，再点一下即可复制");
+          }
+        } catch (err) {
+          delete btn.dataset.waitCopy;
+          btn.disabled = false;
+          btn.textContent = "复制磁力";
+          showToast(sanitizeUserErrorMessage(err, "获取磁力链失败，请稍后重试"));
+        }
+      } else if (action === "open-magnet") {
+        const rid = btn.dataset.rid;
+        const readyMag = btn.dataset.magnet || getCachedMagnetSync(rid);
+        const launchMagnet = (mag) => {
+          execCopyFallback(mag);
+          if (window.isSecureContext && navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(mag).catch(() => {});
+          }
+          const a = document.createElement("a");
+          a.href = mag;
+          a.rel = "noreferrer";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          showToast("已复制磁力链，正在尝试唤起下载器");
+        };
+        if (readyMag && readyMag.startsWith("magnet:?")) {
+          launchMagnet(readyMag);
+          return;
+        }
+        btn.disabled = true;
+        try {
+          const magnet = await resolveResourceMagnet(rid);
+          if (!magnet || !magnet.startsWith("magnet:?")) throw new Error("无效的磁力链");
+          launchMagnet(magnet);
+        } finally {
+          btn.disabled = false;
+        }
+      } else if (action === "copy-raw-magnet") {
+        copySyncNow(btn.dataset.magnet || "", "已复制高清磁力链", btn);
+      } else if (action === "quick-search") {
+        const title = btn.dataset.title || "";
+        if (state.drawerMode === "sheet") {
+          const curBody = $(".drawer-body", drawerContent);
+          state.returnToSheet = {
+            tab: state.sheetTab,
+            filter: state.sheetFilter,
+            scrollTop: curBody ? curBody.scrollTop : 0,
+          };
+        }
+        if (searchInput) {
+          searchInput.value = title;
+          state.searchFilledFromCard = true;
+          syncSearchInputDecor();
+        }
+        await runSearch(title);
+      } else if (action === "sync-douban") {
+        btn.disabled = true;
+        const orig = btn.textContent;
+        btn.textContent = "同步中…";
+        try {
+          await api(`/api/subscriptions/${encodeURIComponent(btn.dataset.sid)}/sync`, { method: "POST" });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          showToast("豆瓣想看已同步");
+        } finally {
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = orig;
+          }
+        }
+      } else if (action === "task-retry") {
+        await api(`/api/tasks/${encodeURIComponent(btn.dataset.tid)}/retry`, { method: "POST", body: {} });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        showToast("已重新排队提交");
+      } else if (action === "task-retry-confirm") {
+        await api(`/api/tasks/${encodeURIComponent(btn.dataset.tid)}/retry`, {
+          method: "POST",
+          body: { confirm_not_submitted: true },
+        });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        showToast("已重新提交到 115");
+      } else if (action === "task-cancel") {
+        await api(`/api/tasks/${encodeURIComponent(btn.dataset.tid)}/cancel`, { method: "POST" });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        showToast("已取消任务");
+      } else if (action === "task-delete") {
+        await api(`/api/tasks/${encodeURIComponent(btn.dataset.tid)}`, { method: "DELETE" });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        showToast("已移除任务记录");
+      } else if (action === "test-conn") {
+        btn.disabled = true;
+        try {
+          const r = await api(`/api/connections/${encodeURIComponent(btn.dataset.cid)}/test`, { method: "POST" });
+          showToast(r.message || "连接正常");
+        } finally {
+          btn.disabled = false;
+        }
+      } else if (action === "del-conn") {
+        await api(`/api/connections/${encodeURIComponent(btn.dataset.cid)}`, { method: "DELETE" });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        renderSettingsDialog({ openAdvanced: true });
+        showToast("已删除连接");
+      }
+    } catch (err) {
+      showToast(sanitizeUserErrorMessage(err, "操作失败"));
+    }
+  });
+
+  /* ---------- 表单提交、实时过滤与全局键盘控制 ---------- */
+
+  searchForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = (searchInput?.value || "").trim();
+    if (!q) {
+      cueCenterFilm();
+      return;
+    }
+    state.returnToSheet = null;
+    await runSearch(q);
+  });
+
+  searchInput.addEventListener("input", () => {
+    state.searchFilledFromCard = false;
+    syncSearchInputDecor();
+  });
+
+  searchClear.addEventListener("click", () => {
+    cancelActiveSearch();
+    searchInput.value = "";
+    state.query = "";
+    state.searchFilledFromCard = false;
+    syncSearchInputDecor();
+    if (state.drawerMode === "search") closeDrawer();
+    searchInput.focus();
+  });
+
+  drawerContent.addEventListener("input", (e) => {
+    if (e.target && e.target.id === "sheet-filter-input") {
+      state.sheetFilter = e.target.value || "";
+      const slot = $("#sheet-list-slot", drawerContent);
+      if (slot) {
+        slot.innerHTML = renderWatchlistRowsHtml(false);
+      }
+    }
+  });
+
+  drawerBackdrop.addEventListener("click", (e) => {
+    if (e.target === drawerBackdrop) closeDrawer();
+  });
+
+  const prewarmRowOnApproach = (e) => {
+    if (state.drawerMode !== "search") return;
+    const row = e.target.closest?.(".row-item");
+    if (!row) return;
+    const btn = row.querySelector?.("[data-rid]");
+    const rid = btn?.dataset?.rid;
+    if (rid && !getCachedMagnetSync(rid)) {
+      resolveResourceMagnet(rid).catch(() => {});
+    }
+  };
+  drawerContent.addEventListener("pointerover", prewarmRowOnApproach, { passive: true });
+  drawerContent.addEventListener("touchstart", prewarmRowOnApproach, { passive: true });
+
+  document.addEventListener("submit", async (e) => {
+    const form = e.target;
+    if (form.id === "settings-douban-form") {
+      e.preventDefault();
+      const input = ($("#settings-douban-input")?.value || "").trim();
+      const enabled = Boolean($("#settings-douban-enabled")?.checked);
+      if (!input) {
+        showToast("请先粘贴豆瓣主页链接或 ID");
+        return;
+      }
+      const submitBtn = $("#settings-douban-submit");
+      const origLabel = submitBtn ? submitBtn.textContent : "保存并同步";
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "正在同步豆瓣…";
+      }
+      try {
+        const res = await api("/api/cue/douban", { method: "POST", body: { input, enabled } });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        renderSettingsDialog();
+        showToast(res.sync_error ? `已保存账号，但同步未完成：${res.sync_error}` : "豆瓣账号已保存并同步");
+      } catch (err) {
+        if (submitBtn && submitBtn.isConnected) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = origLabel;
+        }
+        showToast(sanitizeUserErrorMessage(err, "豆瓣保存失败"));
+      }
+    } else if (form.id === "add-source-form") {
+      e.preventDefault();
+      const kind = $("#src-kind").value;
+      const url = $("#src-url").value.trim();
+      const token = $("#src-token").value.trim();
+      const name = $("#src-name").value.trim() || "默认片源";
+      const config = { url };
+      if (token) config.token = token;
+      if (kind === "alist") config.root = "/";
+      try {
+        await api("/api/connections", { method: "POST", body: { name, kind, config, enabled: true } });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        renderSettingsDialog({ openAdvanced: true });
+        showToast("片源已保存");
+      } catch (err) {
+        showToast(sanitizeUserErrorMessage(err, "片源保存失败"));
+      }
+    } else if (form.id === "manual-import-form") {
+      e.preventDefault();
+      const title = $("#imp-title").value.trim();
+      const magnet = $("#imp-magnet").value.trim();
+      try {
+        const item = await api("/api/import", { method: "POST", body: { title, magnet } });
+        if (state.data?.mode === "115" && state.data?.has_115) {
+          await api("/api/tasks", { method: "POST", body: { resource_id: item.id } });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          showToast("已提交到 115 离线下载");
+        } else {
+          showToast("已保存到本地索引，搜片时可直接找到");
+        }
+        form.reset();
+      } catch (err) {
+        showToast(sanitizeUserErrorMessage(err, "提交失败"));
+      }
+    } else if (form.id === "add-cd2-form") {
+      e.preventDefault();
+      const url = $("#cd2-url").value.trim();
+      const root = $("#cd2-root").value.trim();
+      const token = $("#cd2-token").value.trim();
+      const config = { url, root };
+      if (token) config.token = token;
+      try {
+        await api("/api/connections", {
+          method: "POST",
+          body: { name: "CD2 · 115", kind: "cd2", config, enabled: true },
+        });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        renderSettingsDialog({ openAdvanced: true });
+        showToast("CD2 连接已保存");
+      } catch (err) {
+        showToast(sanitizeUserErrorMessage(err, "CD2 保存失败"));
+      }
+    }
+  });
+
+  document.addEventListener("change", async (e) => {
+    if (e.target.id === "qr-channel-select") {
+      const nextChannel = e.target.value || "alipaymini";
+      await startQrLogin(state.qrScope || "settings", nextChannel);
+      return;
+    }
+    if (e.target.id === "import-client-json") {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const obj = JSON.parse(await file.text());
+        const url = obj.url || obj.gateway_url || "";
+        const token = obj.token || obj.access_token || "";
+        if (!url) throw new Error("文件中未找到网关地址 url");
+        const config = { url };
+        if (token) config.token = token;
+        await api("/api/connections", {
+          method: "POST",
+          body: { name: obj.name || "导入的片源网关", kind: "gateway", config, enabled: true },
+        });
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        renderSettingsDialog({ openAdvanced: true });
+        showToast("已导入片源配置");
+      } catch (err) {
+        showToast(sanitizeUserErrorMessage(err, "配置文件格式不正确"));
+      }
+      e.target.value = "";
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    const tag = (e.target?.tagName || "").toLowerCase();
+    const isTyping = tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable;
+
+    if (e.key === "Escape") {
+      if (state.drawerMode === "search" && state.returnToSheet) {
+        e.preventDefault();
+        restoreSheetFromSearch();
+        return;
+      }
+      if (state.drawerMode) {
+        e.preventDefault();
+        closeDrawer();
       }
       return;
     }
-    if (d.download) return addToDrive(b);
-    if (d.test) return testConnection(d.test, b);
-    if (d.edit) return connectionDialog(d.edit, undefined, b);
-    if (d.delete) return removeConnection(b);
-    if (d.cancel || d.retry || d.undo) return taskAction(b);
-    if (d.sync) return syncSubscription(b);
-    if (d.subEdit) return subscriptionDialog(d.subEdit, b);
-    if (d.search) {
-      storage.set("sessionStorage", "we.subsScroll", String(window.scrollY));
-      state.cameFromSubs = true;
-      state.subsHash = location.hash.slice(1);
-      const extra = { from: "subscriptions" };
-      if (d.year) extra.year = d.year;
-      location.hash = searchHash(d.search, extra);
+
+    if (isTyping) return;
+
+    if (e.key === "/" && state.view === "home" && !dialogEl.open) {
+      e.preventDefault();
+      if (searchInput) {
+        searchInput.focus();
+        searchInput.select();
+      }
       return;
     }
-  } catch (e) {
-    toastError(e);
-  }
-});
 
-document.addEventListener("submit", (ev) => {
-  if (ev.target.id !== "search-form") return;
-  ev.preventDefault();
-  submitSearch($("#query").value);
-});
+    if (state.view === "home" && !state.drawerMode && !dialogEl.open) {
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        nudgeTargetBy(-1);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        nudgeTargetBy(1);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        cueCenterFilm();
+      }
+    }
+  });
 
-document.addEventListener("input", (ev) => {
-  const t = ev.target;
-  if (t.id === "watch-filter") {
-    state.subText = t.value;
-    paintWatch();
-  } else if (t.id === "lib-filter") {
-    state.libText = t.value;
-    const list = $("#lib-list");
-    if (list) list.innerHTML = libListHTML();
-  } else if (t.id === "query") {
-    searchNote("");
-  }
-});
+  dialogEl.addEventListener("click", (e) => {
+    if (e.target === dialogEl) closeDialog();
+  });
 
-document.addEventListener("change", (ev) => {
-  const t = ev.target;
-  if (t.id === "downloader") {
-    state.downloader = t.value;
-    storage.set("localStorage", "we.lastDownloader", t.value);
-    paintResults();
-  } else if (t.id === "film") {
-    state.film = t.value;
-    state.quality = "all";
-    state.resultLimit = 24;
-    paintResults({ animate: true });
-  } else if (t.id === "library-drive") {
-    location.hash = "library?drive=" + enc(t.value);
-  }
-});
+  dialogEl.addEventListener("cancel", (e) => {
+    e.preventDefault();
+    closeDialog();
+  });
 
-const typing = (el) => el && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName));
-document.addEventListener("keydown", (ev) => {
-  const k = ev.key;
-  if ((ev.metaKey || ev.ctrlKey) && k.toLowerCase() === "k") {
-    ev.preventDefault();
-    if ($("#dialog").open) return;
-    focusSearchPage();
-    return;
-  }
-  if (k === "/" && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !typing(document.activeElement) && !$("#dialog").open) {
-    ev.preventDefault();
-    focusSearchPage();
-    return;
-  }
-  if (k === "Escape" && document.activeElement?.id === "query") {
-    const q = document.activeElement;
-    if (q.value) {
-      ev.preventDefault();
-      q.value = "";
-    } else q.blur();
-  }
-});
-function focusSearchPage() {
-  if (state.page === "search" && $("#query")) {
-    $("#query").focus();
-    $("#query").select();
-    return;
-  }
-  state.focusSearch = true;
-  const hash = state.searched && state.lastSearch ? state.lastSearch.hash : "search";
-  go(hash);
-}
+  openSettingsBtn.addEventListener("click", () => openSettingsDialog());
+  modePill.addEventListener("click", () => openSettingsDialog());
 
-function onRoute() {
-  const k = location.hash.slice(1);
-  if (k === state.pendingKey) return;
-  render();
-}
-window.addEventListener("hashchange", onRoute);
-window.addEventListener("popstate", onRoute);
+  brandLink.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (!state.data) return;
+    if (state.drawerMode) {
+      closeDrawer();
+      return;
+    }
+    if (state.view === "setup") {
+      if (window.location.hash === "#setup") history.replaceState(null, "", "#home");
+      contentEl.classList.add("view-fading");
+      setTimeout(() => {
+        contentEl.classList.remove("view-fading");
+        state.view = "home";
+        renderHomeView({ animate: true, choreo: "intro" });
+      }, 180);
+    }
+  });
 
-render();
-refreshTasks();
-setInterval(() => {
-  if (document.visibilityState === "visible") refreshTasks();
-}, 12000);
+  /* ---------- 初始化与静默指纹轮询 ---------- */
+
+  async function boot() {
+    try {
+      await loadState({ silent: false });
+    } catch (err) {
+      contentEl.innerHTML = `
+        <div class="setup-shell">
+          <div class="setup-head">
+            <h1>Cue 服务暂未就绪</h1>
+            <p>${esc(err.message || "无法连接后端接口，请检查 8766 服务状态")}</p>
+          </div>
+        </div>
+      `;
+    }
+    state.pollTimer = setInterval(() => {
+      if (document.hidden) return;
+      loadState({ silent: true }).catch(() => {});
+    }, 6000);
+  }
+
+  boot();
+})();

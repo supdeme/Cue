@@ -68,8 +68,9 @@ MEDIA_EXTENSIONS = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".is
 class CD2:
     _scan_pages = {}
 
-    def __init__(self, config):
+    def __init__(self, config, timeout=10):
         self.endpoint = config["url"]
+        self.timeout = timeout
         url = urlsplit(config["url"])
         if url.scheme not in ("http", "https") or not url.hostname or url.path not in ("", "/"):
             raise ValueError("CD2 地址须包含协议和端口，不能包含路径")
@@ -92,7 +93,7 @@ class CD2:
             request_serializer=lambda m: m.SerializeToString(),
             response_deserializer=MESSAGES[response].FromString,
         )
-        return rpc(MESSAGES[request](**fields), timeout=25, metadata=self.metadata)
+        return rpc(MESSAGES[request](**fields), timeout=self.timeout, metadata=self.metadata)
 
     def ls(self, path):
         result = []

@@ -92,6 +92,35 @@ def safe_folder(title):
     return re.sub(r'[\x00-\x1f/\\:*?"<>|]', "_", title).strip(" .")[:100] or "Untitled"
 
 
+_TECH_CUT_RE = re.compile(
+    r"(?i)(?:^|[\s._\-\[\]【】()])(?:2160p|1080p|720p|480p|UHD|ULTRAHD|Blu-?Ray|BDMV|BDRip|WEB-?DL|WEBRip|HDTV|REMUX|HEVC|AVC|x264|x265|H\.?26[45]|Atmos|TrueHD|DTS(?:-HD)?|DDP?\d|DoVi|HDR\d*\+?|120fps|60fps)\b"
+)
+_BRACKET_MOD_RE = re.compile(
+    r"[\[【][^\]】]*(?:字幕|音轨|国语|国英|粤语|双语|简繁|特效|帧率|高码|版本|杜比|HDR|原盘|BDMV|ISO|DIY|4ksj|cmct|rarbg|dreamhd|parkhd|www\.|\.com|\.cn|\.net|\d+(?:\.\d+)?\s*[GM]B?)[^\]】]*[\]】]",
+    re.I,
+)
+
+
+def clean_folder_title(title: str) -> str:
+    s = str(title or "").strip()
+    if not s:
+        return "Untitled"
+    s = re.sub(r"\.(?:torrent|mkv|mp4|avi|iso|ts|m2ts)$", "", s, flags=re.I)
+    s = re.sub(r"^\d{3,6}[\s._-]+(?=[A-Za-z\u4e00-\u9fff\[【])", "", s)
+    s = _BRACKET_MOD_RE.sub(" ", s)
+    if re.match(r"^[\[【][^\]】]+[\]】]", s):
+        s = re.sub(r"^[\[【]([^\]】]+)[\]】]", r"\1 ", s, count=1)
+    s = re.sub(r"[\[【][^\]】]*[\]】]", " ", s)
+    m_tech = _TECH_CUT_RE.search(s)
+    if m_tech and m_tech.start() > 0:
+        s = s[: m_tech.start()]
+    s = re.sub(r"(?<=[\u4e00-\u9fff])(?:4k|2160p|1080p|uhd|bd)\b", "", s, flags=re.I)
+    s = re.sub(r"[._]+", " ", s)
+    s = re.sub(r"-\d{4,6}$", "", s)
+    s = re.sub(r"\s+", " ", s).strip(" ._-()[]【】")
+    return s or str(title).strip() or "Untitled"
+
+
 class Store:
     def __init__(self, directory):
         self.directory = Path(directory)
@@ -101,6 +130,7 @@ class Store:
         )
         self.token = private_file(self.directory / "admin.token", secrets.token_urlsafe(32))
         self.path = self.directory / "cinebridge.db"
+        self._last_resource_cleanup = 0.0
         with self.db() as db:
             db.executescript("""
             PRAGMA journal_mode=WAL;
@@ -119,11 +149,23 @@ class Store:
               task_id TEXT, last_search REAL NOT NULL DEFAULT 0, UNIQUE(subscription_id,subject_id));
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,
               created REAL NOT NULL, message TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_resources_source_created ON resources(source_id, created DESC);
+            CREATE INDEX IF NOT EXISTS idx_resources_created ON resources(created);
+            CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created DESC);
+            CREATE INDEX IF NOT EXISTS idx_watchlist_subject ON watchlist(subject_id);
             """)
             columns = {r[1] for r in db.execute("PRAGMA table_info(watchlist)")}
             if "cover" not in columns:
                 db.execute("ALTER TABLE watchlist ADD COLUMN cover TEXT NOT NULL DEFAULT ''")
+            if "best_magnet" not in columns:
+                db.execute("ALTER TABLE watchlist ADD COLUMN best_magnet TEXT NOT NULL DEFAULT ''")
+            if "best_name" not in columns:
+                db.execute("ALTER TABLE watchlist ADD COLUMN best_name TEXT NOT NULL DEFAULT ''")
+            if "best_resolution" not in columns:
+                db.execute("ALTER TABLE watchlist ADD COLUMN best_resolution INTEGER NOT NULL DEFAULT 0")
         os.chmod(self.path, 0o600)
+        self.cleanup_resources()
 
     @contextlib.contextmanager
     def db(self):
@@ -144,31 +186,57 @@ class Store:
         with self.db() as db:
             return [dict(x) for x in db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 30")]
 
+    def get_setting(self, key, default=""):
+        with self.db() as db:
+            row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def set_setting(self, key, value):
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)", (key, str(value)))
+
+    def all_settings(self):
+        with self.db() as db:
+            return {r[0]: r[1] for r in db.execute("SELECT key,value FROM settings")}
+
     def save_connection(self, obj):
         cid = obj.get("id") or uuid.uuid4().hex
         kind = obj["kind"]
-        if kind not in ("alist", "json", "cd2", "gateway"):
+        if kind not in ("alist", "json", "cd2", "gateway", "p115"):
             raise ValueError("未知连接类型")
         config = dict(obj.get("config", {}))
         if obj.get("id"):
             old = self.connection(cid, private=True)
             if old and old["kind"] == kind:
-                for field in ("token",) if kind == "gateway" else ("token", "username", "password"):
-                    if not config.get(field):
-                        config[field] = old["config"].get(field, "")
-        url = urlsplit(config.get("url", ""))
-        if (
-            url.scheme not in ("http", "https")
-            or not url.hostname
-            or url.username
-            or url.password
-            or url.fragment
-        ):
-            raise ValueError("连接地址须为 HTTP(S)，凭据请填写在令牌字段")
-        if kind == "gateway" and (url.scheme != "https" or url.query or set(config) - {"url", "token"}):
-            raise ValueError("云端网关须使用 HTTPS，仅填写网关地址和访问令牌")
-        if kind in ("alist", "cd2") and url.query:
-            raise ValueError("服务地址不能包含查询参数")
+                if kind == "p115":
+                    for field in ("cookie", "account", "uid"):
+                        if not config.get(field):
+                            config[field] = old["config"].get(field, "")
+                else:
+                    for field in ("token",) if kind == "gateway" else ("token", "username", "password"):
+                        if not config.get(field):
+                            config[field] = old["config"].get(field, "")
+        if kind == "p115":
+            if not config.get("cookie"):
+                raise ValueError("请先用 115 App 扫码登录")
+            root = str(config.get("root") or "/Cue影音").strip() or "/Cue影音"
+            if not root.startswith("/"):
+                root = "/" + root
+            config["root"] = root
+        else:
+            url = urlsplit(config.get("url", ""))
+            if (
+                url.scheme not in ("http", "https")
+                or not url.hostname
+                or url.username
+                or url.password
+                or url.fragment
+            ):
+                raise ValueError("连接地址须为 HTTP(S)，凭据请填写在令牌字段")
+            if kind == "gateway" and (url.scheme != "https" or url.query or set(config) - {"url", "token"}):
+                raise ValueError("云端网关须使用 HTTPS，仅填写网关地址和访问令牌")
+            if kind in ("alist", "cd2") and url.query:
+                raise ValueError("服务地址不能包含查询参数")
         encrypted = self.cipher.encrypt(json.dumps(config).encode()).decode()
         with self.db() as db:
             db.execute(
@@ -178,23 +246,25 @@ class Store:
             )
         return self.connection(cid)
 
-    def connection(self, cid, private=False):
-        with self.db() as db:
-            row = db.execute("SELECT * FROM connections WHERE id=?", (cid,)).fetchone()
-        if not row:
-            return None
+    def _decode_connection(self, row, private=False):
         out = dict(row)
         out["config"] = json.loads(self.cipher.decrypt(out["config"].encode()))
         if not private:
             out["has_token"] = bool(out["config"].pop("token", None))
+            out["has_cookie"] = bool(out["config"].pop("cookie", None))
             out["has_login"] = bool(out["config"].pop("username", None))
             out["config"].pop("password", None)
         return out
 
+    def connection(self, cid, private=False):
+        with self.db() as db:
+            row = db.execute("SELECT * FROM connections WHERE id=?", (cid,)).fetchone()
+        return self._decode_connection(row, private) if row else None
+
     def connections(self, private=False):
         with self.db() as db:
-            ids = [r[0] for r in db.execute("SELECT id FROM connections ORDER BY rowid")]
-        return [self.connection(cid, private) for cid in ids]
+            rows = db.execute("SELECT * FROM connections ORDER BY rowid").fetchall()
+        return [self._decode_connection(row, private) for row in rows]
 
     def delete_connection(self, cid):
         with self.db() as db:
@@ -212,32 +282,77 @@ class Store:
         h = magnet_hash(magnet)
         if not root.startswith("/") or ".." in root.split("/") or "\\" in root:
             raise ValueError("目标目录须为绝对云盘路径")
-        folder = root.rstrip("/") + "/" + safe_folder(title) + " [" + h[:8] + "]"
+        clean_name = clean_folder_title(title)
+        folder = root.rstrip("/") + "/" + safe_folder(clean_name) + " [" + h[:8] + "]"
         now = time.time()
         with self.db() as db:
-            db.execute(
-                "INSERT OR IGNORE INTO tasks(id,title,magnet,info_hash,downloader_id,folder,created,updated) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (uuid.uuid4().hex, title[:200], magnet, h, downloader_id, folder, now, now),
-            )
-            tid = db.execute(
-                "SELECT id FROM tasks WHERE info_hash=? AND downloader_id=?", (h, downloader_id)
-            ).fetchone()[0]
+            existing = db.execute(
+                "SELECT id, status FROM tasks WHERE info_hash=? AND downloader_id=?", (h, downloader_id)
+            ).fetchone()
+            if existing:
+                tid, old_status = existing[0], existing[1]
+                if old_status in ("cancelled", "failed"):
+                    db.execute(
+                        "UPDATE tasks SET title=?,magnet=?,folder=?,status='queued',progress=0,message='已重新提交',updated=? WHERE id=?",
+                        (title[:200], magnet, folder, now, tid),
+                    )
+            else:
+                tid = uuid.uuid4().hex
+                db.execute(
+                    "INSERT INTO tasks(id,title,magnet,info_hash,downloader_id,folder,created,updated) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (tid, title[:200], magnet, h, downloader_id, folder, now, now),
+                )
         return self.task(tid)
 
-    def task(self, tid):
+    def delete_task(self, tid):
         with self.db() as db:
-            row = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
-        if not row:
-            return None
+            row = db.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()
+            if not row:
+                raise ValueError("任务不存在")
+            if row[0] == "submitting":
+                raise ValueError("任务正在提交中，请稍后再试")
+            db.execute("UPDATE watchlist SET task_id=NULL WHERE task_id=?", (tid,))
+            db.execute("DELETE FROM tasks WHERE id=?", (tid,))
+
+    def unbind_p115(self):
+        now = time.time()
+        with self.db() as db:
+            p115_ids = [
+                r[0] for r in db.execute("SELECT id FROM connections WHERE kind='p115'").fetchall()
+            ]
+            for cid in p115_ids:
+                db.execute(
+                    "UPDATE tasks SET status='cancelled',message='已解绑 115 连接',updated=? "
+                    "WHERE downloader_id=? AND status='queued'",
+                    (now, cid),
+                )
+                db.execute("DELETE FROM connections WHERE id=?", (cid,))
+            subs = [
+                json.loads(r[0]) for r in db.execute("SELECT data FROM subscriptions ORDER BY rowid").fetchall()
+            ]
+            for sub in subs:
+                if sub.get("downloader_id") in p115_ids or (not p115_ids and sub.get("auto_download")):
+                    sub["auto_download"] = False
+                    sub["downloader_id"] = ""
+                    db.execute("UPDATE subscriptions SET data=? WHERE id=?", (json.dumps(sub), sub["id"]))
+        return p115_ids
+
+    @staticmethod
+    def _decode_task(row):
         out = dict(row)
         out["files"] = json.loads(out["files"])
         return out
 
+    def task(self, tid):
+        with self.db() as db:
+            row = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+        return self._decode_task(row) if row else None
+
     def tasks(self):
         with self.db() as db:
-            ids = [r[0] for r in db.execute("SELECT id FROM tasks ORDER BY created DESC")]
-        return [self.task(tid) for tid in ids]
+            rows = db.execute("SELECT * FROM tasks ORDER BY created DESC").fetchall()
+        return [self._decode_task(row) for row in rows]
 
     def update_task(self, tid, **fields):
         allowed = {"status", "progress", "message", "files"}
@@ -267,16 +382,63 @@ class Store:
                 "UPDATE tasks SET status='needs_review',message='服务重启，正在核对远端提交结果' WHERE status='submitting'"
             )
 
-    def cache_resource(self, item, source_id):
+    @staticmethod
+    def _prepare_resource(item, source_id, now):
         value = dict(item, source_id=source_id)
+        raw_mag = value.get("magnet")
+        if isinstance(raw_mag, str) and raw_mag.startswith("magnet:?"):
+            with contextlib.suppress(ValueError):
+                value["info_hash"] = magnet_hash(raw_mag)
         rid = hashlib.sha256((source_id + "\n" + json.dumps(item, sort_keys=True)).encode()).hexdigest()[:24]
         value["id"] = rid
+        return value, (rid, source_id, item["title"], json.dumps(value), now)
+
+    def cache_resource(self, item, source_id):
+        return self.cache_resources([item], source_id)[0]
+
+    def cache_resources(self, items, source_id, ttl_seconds=86400):
+        now = time.time()
+        values, rows = [], []
+        for item in items:
+            value, row = self._prepare_resource(item, source_id, now)
+            values.append(value)
+            rows.append(row)
+        if not rows and now - self._last_resource_cleanup < 300:
+            return values
         with self.db() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO resources VALUES (?,?,?,?,?)",
-                (rid, source_id, item["title"], json.dumps(value), time.time()),
+            if rows:
+                db.executemany("INSERT OR REPLACE INTO resources VALUES (?,?,?,?,?)", rows)
+            if ttl_seconds > 0 and now - self._last_resource_cleanup >= 300:
+                db.execute(
+                    "DELETE FROM resources WHERE source_id != 'import' AND created < ?",
+                    (now - ttl_seconds,),
+                )
+                self._last_resource_cleanup = now
+        return values
+
+    def cleanup_resources(self, max_age=86400):
+        now = time.time()
+        with self.db() as db:
+            cur = db.execute(
+                "DELETE FROM resources WHERE source_id != 'import' AND created < ?",
+                (now - max_age,),
             )
-        return value
+            self._last_resource_cleanup = now
+            return cur.rowcount
+
+    def update_resource_magnet(self, rid, magnet):
+        h = magnet_hash(magnet)
+        with self.db() as db:
+            row = db.execute("SELECT data FROM resources WHERE id=?", (rid,)).fetchone()
+            if not row:
+                return None
+            value = json.loads(row[0])
+            if value.get("magnet") == magnet and value.get("info_hash") == h:
+                return value
+            value["magnet"] = magnet
+            value["info_hash"] = h
+            db.execute("UPDATE resources SET data=? WHERE id=?", (json.dumps(value), rid))
+            return value
 
     def resource(self, rid):
         with self.db() as db:
@@ -288,7 +450,13 @@ class Store:
             rows = db.execute(
                 "SELECT data FROM resources WHERE source_id='import' ORDER BY created DESC"
             ).fetchall()
-        return [json.loads(r[0]) for r in rows if query.casefold() in json.loads(r[0])["title"].casefold()]
+        needle = query.casefold()
+        out = []
+        for r in rows:
+            obj = json.loads(r[0])
+            if needle in obj["title"].casefold():
+                out.append(obj)
+        return out
 
     def save_subscription(self, obj):
         sid = obj.get("id") or uuid.uuid4().hex
@@ -311,6 +479,11 @@ class Store:
         with self.db() as db:
             return [json.loads(r[0]) for r in db.execute("SELECT data FROM subscriptions ORDER BY rowid")]
 
+    def delete_subscription(self, sid):
+        with self.db() as db:
+            db.execute("DELETE FROM watchlist WHERE subscription_id=?", (sid,))
+            db.execute("DELETE FROM subscriptions WHERE id=?", (sid,))
+
     def watchlist_cover(self, subject_id):
         with self.db() as db:
             row = db.execute(
@@ -322,3 +495,32 @@ class Store:
     def watchlist(self):
         with self.db() as db:
             return [dict(r) for r in db.execute("SELECT * FROM watchlist ORDER BY rowid DESC")]
+
+    def watchlist_item(self, wid):
+        with self.db() as db:
+            row = db.execute("SELECT * FROM watchlist WHERE id=?", (wid,)).fetchone()
+            return dict(row) if row else None
+
+    def watch_item(self, wid):
+        with self.db() as db:
+            row = db.execute("SELECT * FROM watchlist WHERE id=?", (wid,)).fetchone()
+            if not row:
+                raise ValueError("想看条目不存在")
+            if row["status"] in ("baseline", "needs_review", "waiting"):
+                db.execute("UPDATE watchlist SET status='waiting', last_search=0 WHERE id=?", (wid,))
+            updated = db.execute("SELECT * FROM watchlist WHERE id=?", (wid,)).fetchone()
+            return dict(updated)
+
+    def watch_all_baseline(self):
+        with self.db() as db:
+            cur = db.execute(
+                "UPDATE watchlist SET status='waiting', last_search=0 WHERE status IN ('baseline', 'needs_review')"
+            )
+            count = cur.rowcount
+            subs = [
+                json.loads(r[0]) for r in db.execute("SELECT data FROM subscriptions ORDER BY rowid").fetchall()
+            ]
+            for sub in subs:
+                sub["import_history"] = True
+                db.execute("UPDATE subscriptions SET data=? WHERE id=?", (json.dumps(sub), sub["id"]))
+        return count
