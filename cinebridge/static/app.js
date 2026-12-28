@@ -1342,6 +1342,11 @@
 
     if (state.view === "setup") {
       modePill.hidden = true;
+    } else if (d.demo_mode) {
+      modePill.hidden = false;
+      modeDot.className = "status-dot blue";
+      modeLabel.textContent = "在线体验版 · 部署到本机";
+      modePill.title = "当前为公开在线体验站 · 点击查看 2 分钟本地与飞牛 NAS 部署命令";
     } else {
       modePill.hidden = false;
       modeDot.className = "status-dot";
@@ -1364,14 +1369,17 @@
     }
 
     const activeTasks = (d.tasks || []).filter((t) => t.status !== "completed" && t.status !== "cancelled");
-    if (activeTasks.length > 0 && d.mode === "115") {
+    if (activeTasks.length > 0 && d.mode === "115" && !d.demo_mode) {
       tasksPill.hidden = false;
       tasksPillLabel.textContent = `入库中 ${activeTasks.length}`;
     } else {
       tasksPill.hidden = true;
     }
 
-    if (d.douban) {
+    if (d.demo_mode) {
+      syncDoubanTopBtn.textContent = "绑定豆瓣 / 115";
+      syncDoubanTopBtn.title = "一行命令部署到你的电脑或飞牛 NAS 即可绑定私人账号";
+    } else if (d.douban) {
       const disp = doubanDisplayName(d.douban);
       syncDoubanTopBtn.textContent = "同步豆瓣";
       syncDoubanTopBtn.title = `${disp} (@${d.douban.user_id}) · ${formatRelativeTime(d.douban.last_poll)}`;
@@ -1857,6 +1865,18 @@
 
   function renderMineEmptyStageHtml() {
     const d = state.data;
+    if (d?.demo_mode) {
+      return `
+        <div class="mine-empty-stage">
+          <h2 class="mine-empty-title">在你的设备上开启私人片单与自动入库</h2>
+          <p class="mine-empty-desc">当前为公开在线体验站（可直接搜片并复制 4K 磁力）。一行命令部署到你的电脑或飞牛 NAS 后，即可扫码绑定 115 与豆瓣「想看」24 小时自动入库，登录态 100% 保存在你本地。</p>
+          <div class="mine-empty-actions">
+            <button type="button" class="primary btn-sm" data-action="open-settings-douban">两分钟部署到本机</button>
+            <button type="button" class="ghost btn-sm" data-action="switch-deck" data-deck="featured">返回 4K 精选</button>
+          </div>
+        </div>
+      `;
+    }
     const hasDouban = Boolean(d?.douban);
     if (hasDouban) {
       return `
@@ -2940,8 +2960,73 @@
     }, 270);
   }
 
+  const DEMO_CMD_MAC = "curl -fsSL https://cue.mukicheung.com/install.sh | bash";
+  const DEMO_CMD_WIN = "irm https://cue.mukicheung.com/install.ps1 | iex";
+  const DEMO_CMD_FNOS = `services:
+  cue:
+    image: cue.mukicheung.com/mukicheung/cue:latest
+    container_name: cue
+    restart: unless-stopped
+    ports:
+      - "8766:8766"
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      - cue-data:/data
+
+volumes:
+  cue-data:`;
+
   function renderSettingsDialog({ openAdvanced = false } = {}) {
     const d = state.data;
+    if (d?.demo_mode) {
+      dialogContent.innerHTML = `
+        <div class="dialog-head">
+          <h2 class="dialog-title" id="dialog-title">将 Cue 部署到你的设备</h2>
+          <button type="button" class="icon-close" data-action="close-dialog" aria-label="关闭">×</button>
+        </div>
+        <div class="dialog-body">
+          <section class="setting-group" style="padding-bottom:12px;">
+            <p class="step-desc" style="margin:0;">公开体验站已开放 3D 海报舞台与 4K 搜片复制磁力。<strong>115 扫码与豆瓣 24 小时自动入库</strong>仅在你自己的设备上运行，凭据 100% 加密保存在本地。</p>
+          </section>
+
+          <section class="setting-group" style="padding:12px 0;">
+            <div class="setting-head">
+              <h3 class="setting-title">方式一 · Mac / Linux 一行启动（免装 Docker 与 Python）</h3>
+            </div>
+            <div class="input-row">
+              <input class="input" type="text" readonly value="${esc(DEMO_CMD_MAC)}" aria-label="Mac 安装命令" />
+              <button type="button" class="primary btn-sm" data-action="copy-deploy-cmd" data-cmd="mac">复制命令</button>
+            </div>
+          </section>
+
+          <section class="setting-group" style="padding:12px 0;">
+            <div class="setting-head">
+              <h3 class="setting-title">方式二 · Windows 一行启动（PowerShell 免配环境）</h3>
+            </div>
+            <div class="input-row">
+              <input class="input" type="text" readonly value="${esc(DEMO_CMD_WIN)}" aria-label="Windows 安装命令" />
+              <button type="button" class="primary btn-sm" data-action="copy-deploy-cmd" data-cmd="win">复制命令</button>
+            </div>
+          </section>
+
+          <section class="setting-group" style="padding:12px 0;">
+            <div class="setting-head">
+              <h3 class="setting-title">方式三 · 飞牛 NAS（fnOS · Docker → Compose 直接粘贴启动）</h3>
+              <button type="button" class="primary btn-sm" data-action="copy-deploy-cmd" data-cmd="fnos">复制 Compose</button>
+            </div>
+            <pre class="input" style="white-space:pre;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.42;padding:8px 12px;margin:6px 0 0;">${esc(DEMO_CMD_FNOS)}</pre>
+          </section>
+
+          <section class="setting-group" style="border-bottom:none;padding:10px 0 2px;">
+            <div class="btn-row">
+              <a class="secondary btn-sm" href="https://github.com/Mukicheung/Cue" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">访问 GitHub 开源仓库 (Mukicheung/Cue) ›</a>
+            </div>
+          </section>
+        </div>
+      `;
+      return;
+    }
     const sub = d.douban;
     const drive = d.drive;
     const is115 = state.settingsMode === "115";
@@ -3088,6 +3173,22 @@
           ${modeSection}
         </section>
 
+        ${
+          d.shortcut_available
+            ? `
+        <section class="setting-group">
+          <div class="setting-head">
+            <h3 class="setting-title">3. iPhone 侧键识屏入库（Action Button / 轻点背面）</h3>
+          </div>
+          <p class="step-desc" style="margin-top:0;">在同一个 Wi-Fi 下用 iPhone Safari 打开本页（<code>http://你的设备局域网IP:${esc(window.location.port || "8766")}</code>），点击下方按钮安装快捷指令并填入该地址；刷到电影画面按一下侧键即可自动识屏入库。</p>
+          <div class="btn-row">
+            <a class="secondary btn-sm" href="/api/cue/shortcut.shortcut" download="Cue识屏入库.shortcut" style="text-decoration:none;">下载 iPhone 识屏快捷指令</a>
+          </div>
+        </section>
+        `
+            : ""
+        }
+
         <details class="advanced-drawer" ${openAdvanced ? "open" : ""}>
           <summary>高级设置与 AI 排障</summary>
           <div class="advanced-body">
@@ -3184,8 +3285,8 @@
     }
     if (!silent) {
       state.setupMode = data.has_115 ? "115" : data.mode || "magnet";
-      // 开箱第 0 秒直达满血 3D Cover Flow 海报舞台，仅当 URL 显式带 #setup 才进向导页
-      const wantSetup = window.location.hash === "#setup";
+      // 开箱第 0 秒直达满血 3D Cover Flow 海报舞台，仅当非演示模式且 URL 显式带 #setup 才进向导页
+      const wantSetup = !data.demo_mode && window.location.hash === "#setup";
       state.view = wantSetup ? "setup" : "home";
       if (state.view === "setup") {
         renderSetupView({ animate: true });
@@ -3674,6 +3775,11 @@
           state.setupMode = state.data?.has_115 ? "115" : state.data?.mode || "115";
           renderSetupView({ animate: true });
         }, 200);
+      } else if (action === "copy-deploy-cmd") {
+        const which = btn.dataset.cmd;
+        const txt = which === "win" ? DEMO_CMD_WIN : which === "fnos" ? DEMO_CMD_FNOS : DEMO_CMD_MAC;
+        const label = which === "fnos" ? "已复制飞牛 Compose 配置，打开飞牛 Docker 粘贴即可" : "已复制一键启动命令";
+        copySyncNow(txt, label, btn);
       } else if (action === "copy-diag") {
         copyDiagnosticsSync(btn);
       } else if (action === "filter-res") {

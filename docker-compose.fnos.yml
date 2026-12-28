@@ -1,21 +1,17 @@
-# 飞牛 NAS（fnOS）专用 Compose：在飞牛「Docker -> Compose -> 新增项目」直接粘贴即可
-# 启动后在浏览器打开 http://你的飞牛局域网IP:8766，按页面两步引导扫码绑定 115 即可
+# 飞牛 NAS（fnOS）专用零配置 Compose：无需下载代码仓库，在飞牛「Docker -> Compose -> 新增项目」直接粘贴点启动即可
+# 国内网络默认走 cue.mukicheung.com 直连镜像加速（海外环境也可改为 ghcr.io/mukicheung/cue:latest）
+# 启动后浏览器打开 http://你的飞牛局域网IP:8766，按页面两步引导扫码绑定 115 即可
 services:
   cue:
-    build: .
-    image: cue:local
+    image: cue.mukicheung.com/mukicheung/cue:latest
     container_name: cue
     restart: unless-stopped
     ports:
       - "8766:8766"
     environment:
-      # 如需预填片源接口，取消下面注释并填入你的片源地址与令牌（也可以启动后在网页「设置 -> 高级设置」里填）
-      # - CUE_SOURCE_URL=https://your-source.example.com
-      # - CUE_SOURCE_KIND=gateway
-      # - CUE_SOURCE_TOKEN=your-token
       - TZ=Asia/Shanghai
     volumes:
-      - ./cue-data:/data
+      - cue-data:/data
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -23,3 +19,6 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=32m,mode=1777
+
+volumes:
+  cue-data:

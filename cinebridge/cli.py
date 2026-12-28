@@ -109,7 +109,7 @@ def main():
         token = os.environ.get("CINEBRIDGE_TOKEN")
         if not token:
             token_path = Path(os.environ.get("CINEBRIDGE_TOKEN_FILE", str(directory / "admin.token")))
-            token = token_path.read_text().strip() if token_path.exists() else ""
+            token = token_path.read_text(encoding="utf-8").strip() if token_path.exists() else ""
         with httpx.Client(
             base_url=args.url,
             headers={"Authorization": "Bearer " + token} if token else {},
@@ -164,7 +164,7 @@ def main():
                     if args.file.stat().st_size > 16384:
                         raise ValueError("授权文件过大")
                     try:
-                        bundle = json.loads(args.file.read_text())
+                        bundle = json.loads(args.file.read_text(encoding="utf-8"))
                         if (
                             not isinstance(bundle, dict)
                             or not isinstance(bundle.get("url"), str)
@@ -184,7 +184,7 @@ def main():
                     )
                 elif args.action == "add":
                     secret = (
-                        args.token_file.read_text().strip()
+                        args.token_file.read_text(encoding="utf-8").strip()
                         if args.token_file
                         else ""
                         if args.no_token

@@ -387,7 +387,7 @@ class Engine:
             user_id = sub["user_id"]
             statuses = list(sub["statuses"])
 
-        source = DoubanSource()
+        source = DoubanSource(allow_truncate=True)
         try:
             items = source.fetch(user_id, statuses)
             with self.lock:
@@ -433,7 +433,7 @@ class Engine:
         result_box: dict = {"error": None}
 
         def _worker():
-            source = DoubanSource()
+            source = DoubanSource(allow_truncate=True)
 
             def _on_preview(preview_items, preview_snap, preview_nick, is_complete):
                 if not is_complete:

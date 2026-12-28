@@ -1,5 +1,4 @@
 import base64
-import fcntl
 import os
 import posixpath
 import re
@@ -21,14 +20,65 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from . import __version__
 from .cd2 import CD2
 from .connectors import (
+    choose_candidate,
     extract_douban_user_id,
     fetch_poster,
     is_valid_douban_uid,
     parse_release,
 )
-from .core import Store, magnet_hash, torrent_magnet
+from .core import Store, acquire_instance_lock, clean_folder_title, magnet_hash, torrent_magnet
 from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, Engine
 from .p115 import P115Direct, qr_image, qr_poll, qr_start
+
+
+class DemoModeBlocked(Exception):
+    """Raised when a mutating or private endpoint is invoked on the public demo site."""
+
+
+_UI_NOISE_RE = re.compile(
+    r"^(?:\d{1,2}:\d{2}|\d{1,3}%|4G|5G|LTE|Wi-?Fi|中国移动|中国联通|中国电信|"
+    r"想看|看过|在看|豆瓣评分|豆瓣电影|选集|简介|评论|弹幕|关注|已关注|收藏|分享|转发|点赞|"
+    r"展开|收起|打开\s*App|立即观看|全屏|倍速|高清|超清|蓝光|搜索|返回|首页|我的|设置)$",
+    re.I,
+)
+
+
+def extract_shortcut_candidates(query: str = "", text: str = "") -> list[str]:
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _push(val: str) -> None:
+        s = re.sub(r"\s+", " ", (val or "")).strip(" \t\r\n·•|/-_—:：\"'“”‘’《》【】[]()")
+        if not (1 <= len(s) <= 36):
+            return
+        if re.fullmatch(r"[\d\W_]+", s) or _UI_NOISE_RE.fullmatch(s):
+            return
+        if any(
+            bad in s
+            for bad in ("http://", "https://", "magnet:?", "豆瓣评分", "人评价", "快捷指令", "截屏", "识别")
+        ):
+            return
+        k = s.casefold()
+        if k not in seen:
+            seen.add(k)
+            candidates.append(s)
+
+    if query and query.strip():
+        for m in re.finditer(r"《([^《》]{1,36})》", query):
+            _push(m.group(1))
+        _push(query.strip())
+
+    raw_text = (text or "").strip()
+    if raw_text:
+        for m in re.finditer(r"《([^《》]{1,36})》", raw_text):
+            _push(m.group(1))
+        lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        for ln in lines:
+            clean_ln = re.sub(r"\s*[（(](?:19|20)\d{2}[)）]\s*$", "", ln).strip()
+            clean_ln = re.split(r"\s+[|｜/]\s+|\s+豆瓣\s*\d", clean_ln)[0].strip()
+            if 2 <= len(clean_ln) <= 24 and not re.search(r"[。！？；，,]{2,}|@\w+", clean_ln):
+                _push(clean_ln)
+    return candidates[:4]
 
 
 class Model(BaseModel):
@@ -70,6 +120,12 @@ class P115FolderBody(Model):
     create: bool = False
 
 
+class ShortcutBody(Model):
+    query: str = Field(default="", max_length=300)
+    text: str = Field(default="", max_length=20000)
+    auto_enqueue: bool = True
+
+
 class Import(Model):
     title: str = Field(min_length=1, max_length=200)
     magnet: str = Field(default="", max_length=16384)
@@ -104,11 +160,23 @@ class Subscription(Model):
         return v
 
 
-def create_app(directory=None, worker=True, use_default_source: bool | None = None):
+def create_app(
+    directory=None,
+    worker=True,
+    use_default_source: bool | None = None,
+    demo_mode: bool | None = None,
+):
+    is_demo = (
+        demo_mode
+        if demo_mode is not None
+        else os.environ.get("CUE_DEMO_MODE", "").strip().lower() in ("1", "true", "yes")
+    )
+    if is_demo:
+        worker = False
     store = Store(directory or os.environ.get("CINEBRIDGE_DATA", Path.home() / ".local/share/cinebridge"))
     # Optional zero-config bootstrap from environment variables for Docker / fnOS deployments.
     env_src_url = (os.environ.get("CUE_SOURCE_URL") or "").strip()
-    if env_src_url and not [c for c in store.connections() if c["kind"] not in DRIVE_KINDS]:
+    if not is_demo and env_src_url and not [c for c in store.connections() if c["kind"] not in DRIVE_KINDS]:
         env_kind = (os.environ.get("CUE_SOURCE_KIND") or "gateway").strip().lower()
         if env_kind in ("gateway", "alist", "json"):
             cfg = {"url": env_src_url}
@@ -124,26 +192,29 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
     no_default = os.environ.get("CUE_NO_DEFAULT_SOURCE", "").strip() == "1"
     if no_default:
         default_gw = ""
-    elif use_default_source is True or (use_default_source is None and worker) or os.environ.get("CUE_DEFAULT_GATEWAY"):
+    elif (
+        use_default_source is True
+        or (use_default_source is None and (worker or is_demo))
+        or os.environ.get("CUE_DEFAULT_GATEWAY")
+    ):
         default_gw = (os.environ.get("CUE_DEFAULT_GATEWAY") or DEFAULT_PUBLIC_GATEWAY).strip()
     else:
         default_gw = ""
 
     engine = Engine(store, default_gateway=default_gw)
 
+    def _guard_demo():
+        if is_demo:
+            raise DemoModeBlocked(
+                "当前为在线体验站（可直接搜片与复制 4K 磁力）；如需绑定私人 115 网盘与豆瓣自动追更，请一行命令部署到你自己的电脑或飞牛 NAS"
+            )
+
     @asynccontextmanager
     async def lifespan(app):
         thread = None
         lockfile = None
         if worker:
-            lockfile = open(store.directory / "worker.lock", "w")
-            try:
-                fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                lockfile.close()
-                raise RuntimeError(
-                    "该数据目录已有 Cue 实例在运行，只支持单进程部署"
-                ) from None
+            lockfile = acquire_instance_lock(store.directory / "worker.lock")
             thread = threading.Thread(target=engine.run, daemon=True, name="cinebridge-worker")
             thread.start()
         yield
@@ -182,7 +253,7 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         )
         if (
             request.url.path.startswith("/api/posters/") or request.url.path.startswith("/static/posters/")
@@ -191,6 +262,10 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
         else:
             response.headers["Cache-Control"] = "no-store"
         return response
+
+    @app.exception_handler(DemoModeBlocked)
+    async def demo_blocked_error(request, exc):
+        return JSONResponse({"detail": str(exc), "demo_mode": True}, status_code=403)
 
     @app.exception_handler(ValueError)
     async def validation_error(request, exc):
@@ -203,10 +278,19 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.get("/healthz")
     def health():
-        return {"status": "ok", "version": __version__}
+        return {"status": "ok", "version": __version__, "demo_mode": is_demo}
 
     @app.get("/api/overview")
     def overview():
+        if is_demo:
+            return {
+                "counts": {},
+                "connections": [],
+                "subscriptions": 0,
+                "events": [],
+                "worker": {"enabled": False, "last_tick": 0, "message": ""},
+                "demo_mode": True,
+            }
         return {
             "counts": dict(Counter(t["status"] for t in store.tasks())),
             "connections": store.connections(),
@@ -217,10 +301,11 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.get("/api/connections")
     def connections():
-        return store.connections()
+        return [] if is_demo else store.connections()
 
     @app.post("/api/connections")
     def connection_save(body: Connection):
+        _guard_demo()
         if body.kind == "p115":
             if set(body.config) - {"cookie", "root", "account", "uid"}:
                 raise ValueError("不支持的 115 配置字段")
@@ -233,11 +318,13 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.delete("/api/connections/{cid}")
     def connection_delete(cid: str):
+        _guard_demo()
         store.delete_connection(cid)
         return {"ok": True}
 
     @app.post("/api/connections/{cid}/test")
     def connection_test(cid: str):
+        _guard_demo()
         c = store.connection(cid, private=True)
         if not c:
             raise ValueError("连接不存在")
@@ -273,6 +360,7 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.post("/api/import")
     def import_resource(body: Import):
+        _guard_demo()
         if body.torrent:
             try:
                 magnet = torrent_magnet(base64.b64decode(body.torrent, validate=True))
@@ -298,10 +386,11 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.get("/api/tasks")
     def tasks():
-        return store.tasks()
+        return [] if is_demo else store.tasks()
 
     @app.post("/api/tasks")
     def task_create(body: Task):
+        _guard_demo()
         try:
             task = engine.enqueue_resource(body.resource_id, body.downloader_id)
             engine.wake()
@@ -313,12 +402,14 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.delete("/api/tasks/{tid}")
     def task_delete(tid: str):
+        _guard_demo()
         with engine.lock:
             store.delete_task(tid)
         return {"ok": True}
 
     @app.post("/api/tasks/{tid}/{action}")
     def task_action(tid: str, action: Literal["cancel", "retry"], body: RetryOptions | None = None):
+        _guard_demo()
         woke = False
         with engine.lock:
             task = store.task(tid)
@@ -343,10 +434,11 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.get("/api/library")
     def library():
-        return [t for t in store.tasks() if t["status"] == "completed"]
+        return [] if is_demo else [t for t in store.tasks() if t["status"] == "completed"]
 
     @app.get("/api/library/browse")
     def browse_library(connection_id: str, path: str = ""):
+        _guard_demo()
         c = store.connection(connection_id, private=True)
         if not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
             raise ValueError("请先连接 115 网盘")
@@ -371,10 +463,11 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.get("/api/subscriptions")
     def subscriptions():
-        return store.subscriptions()
+        return [] if is_demo else store.subscriptions()
 
     @app.post("/api/subscriptions")
     def subscription_save(body: Subscription):
+        _guard_demo()
         if body.auto_download:
             c = store.connection(body.downloader_id)
             if not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
@@ -389,11 +482,14 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.post("/api/subscriptions/{sid}/sync")
     def subscription_sync(sid: str):
+        _guard_demo()
         engine.sync(sid)
         return store.subscription(sid)
 
     @app.get("/api/watchlist")
     def watchlist():
+        if is_demo:
+            return []
         out = []
         for row in store.watchlist():
             cover = row.pop("cover", "")
@@ -403,12 +499,14 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.post("/api/watchlist/watch-all")
     def watchlist_watch_all():
+        _guard_demo()
         updated = store.watch_all_baseline()
         engine.trigger_search_async()
         return {"ok": True, "updated": updated}
 
     @app.post("/api/watchlist/{wid}/watch")
     def watchlist_watch_one(wid: str):
+        _guard_demo()
         row = store.watch_item(wid)
         cover = row.pop("cover", "")
         row["poster"] = f"/api/posters/{row['subject_id']}" if cover else None
@@ -507,8 +605,29 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
         p115s = [c for c in conns if c["kind"] == "p115"]
         return p115s[0] if p115s else (conns[0] if conns else None)
 
+    shortcut_file = Path(__file__).parent / "shortcuts" / "Cue识屏入库.shortcut"
+
     @app.get("/api/cue/state")
     def cue_state():
+        has_shortcut = shortcut_file.is_file()
+        if is_demo:
+            has_source = bool(engine.default_gateway) or not no_default
+            return {
+                "version": __version__,
+                "demo_mode": True,
+                "shortcut_available": has_shortcut,
+                "mode": "magnet",
+                "setup_done": True,
+                "has_115": False,
+                "has_source": has_source,
+                "drive": None,
+                "sources": [],
+                "connections": [],
+                "douban": None,
+                "watchlist": [],
+                "tasks": [],
+                "worker": {"enabled": False, "last_tick": 0, "message": ""},
+            }
         conns = store.connections()
         sources = [c for c in conns if c["kind"] not in DRIVE_KINDS and c["enabled"]]
         drive = _active_drive(conns)
@@ -525,6 +644,8 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
         has_source = bool(sources) or bool(engine.default_gateway) or not no_default
         return {
             "version": __version__,
+            "demo_mode": False,
+            "shortcut_available": has_shortcut,
             "mode": mode or ("115" if drive else "magnet"),
             "setup_done": setup_done,
             "has_115": bool(drive),
@@ -540,6 +661,7 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.post("/api/cue/mode")
     def cue_set_mode(body: CueModeBody):
+        _guard_demo()
         store.set_setting("mode", body.mode)
         if body.setup_done:
             store.set_setting("setup_done", "1")
@@ -558,6 +680,7 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.post("/api/cue/douban")
     def cue_save_douban(body: CueDoubanBody):
+        _guard_demo()
         uid = extract_douban_user_id(body.input)
         drive = _active_drive()
         mode = store.get_setting("mode", "") or ("115" if drive else "magnet")
@@ -599,12 +722,14 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.delete("/api/cue/douban")
     def cue_delete_douban():
+        _guard_demo()
         for old in store.subscriptions():
             store.delete_subscription(old["id"])
         return {"ok": True}
 
     @app.delete("/api/cue/115")
     def cue_unbind_115():
+        _guard_demo()
         with engine.lock:
             store.unbind_p115()
             if not _active_drive():
@@ -613,6 +738,7 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.post("/api/115/qr/start")
     def api_115_qr_start(body: QrStartBody | None = None):
+        _guard_demo()
         app_name = body.app if body else "alipaymini"
         tok = qr_start(app_name)
         tok["image_url"] = f"/api/115/qr/image?uid={tok['uid']}&app={tok['app']}"
@@ -620,11 +746,13 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.get("/api/115/qr/image")
     def api_115_qr_image(uid: str, app: str = "alipaymini"):
+        _guard_demo()
         png = qr_image(uid, app)
         return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
 
     @app.post("/api/115/qr/poll")
     def api_115_qr_poll(body: QrPollBody):
+        _guard_demo()
         res = qr_poll(body.uid, body.time, body.sign, body.app)
         if res.get("state") != "confirmed":
             return res
@@ -662,6 +790,7 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.get("/api/115/folders")
     def api_115_folders(path: str = "/"):
+        _guard_demo()
         drive = _active_drive()
         if not drive:
             raise ValueError("尚未绑定 115 网盘")
@@ -680,6 +809,7 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
 
     @app.post("/api/115/folder")
     def api_115_set_folder(body: P115FolderBody):
+        _guard_demo()
         drive = _active_drive()
         if not drive:
             raise ValueError("尚未绑定 115 网盘")
@@ -698,8 +828,139 @@ def create_app(directory=None, worker=True, use_default_source: bool | None = No
             {"id": full["id"], "name": full["name"], "kind": full["kind"], "config": cfg, "enabled": True}
         )
 
+    @app.post("/api/cue/shortcut")
+    async def api_cue_shortcut(request: Request, format: str = "json"):
+        as_text = (format or "").strip().lower() == "text"
+        ctype = (request.headers.get("content-type") or "").lower()
+        raw_bytes = await request.body()
+        q_val, t_val, auto_enq = "", "", True
+        try:
+            if "application/json" in ctype or raw_bytes.lstrip().startswith(b"{"):
+                import json as _json
+
+                payload = _json.loads(raw_bytes.decode("utf-8", errors="replace") or "{}")
+                body = ShortcutBody(**payload)
+                q_val, t_val, auto_enq = body.query, body.text, body.auto_enqueue
+            else:
+                from urllib.parse import parse_qs as _pqs
+
+                parsed_form = _pqs(raw_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
+                q_val = (parsed_form.get("query") or [""])[0][:300]
+                t_val = (parsed_form.get("text") or [""])[0][:20000]
+                if not q_val and not t_val and raw_bytes:
+                    t_val = raw_bytes.decode("utf-8", errors="replace")[:20000]
+        except Exception:
+            if as_text:
+                return Response("请求格式无法识别，请更新快捷指令后重试", media_type="text/plain; charset=utf-8")
+            raise ValueError("快捷指令参数格式不正确") from None
+
+        def _err_out(msg: str):
+            if as_text:
+                return Response(msg, media_type="text/plain; charset=utf-8")
+            raise ValueError(msg)
+
+        cands = extract_shortcut_candidates(q_val, t_val)
+        if not cands:
+            return _err_out("未在当前画面识别到电影或剧集名称，请切到有片名的画面重试")
+        chosen = None
+        matched_query = ""
+        last_err = ""
+        for cand in cands:
+            res = engine.search(cand)
+            items = res.get("items") or []
+            if not items:
+                if res.get("errors"):
+                    last_err = res["errors"][0].get("message") or ""
+                continue
+            strict = choose_candidate(cand, None, items)
+            if strict:
+                chosen = strict
+                matched_query = cand
+                break
+            ranked = sorted(
+                items,
+                key=lambda r: (
+                    int(r.get("resolution") or 0),
+                    1 if re.search(r"中字|中文字幕|国语|简繁|双语", str(r.get("name") or "")) else 0,
+                    int(r.get("size") or 0),
+                ),
+                reverse=True,
+            )
+            chosen = ranked[0]
+            matched_query = cand
+            break
+        if not chosen:
+            return _err_out(last_err or f"暂未找到《{cands[0]}》的高清片源")
+
+        clean_title = clean_folder_title(chosen.get("title") or matched_query)
+        res_num = int(chosen.get("resolution") or 0)
+        res_label = "4K UHD" if res_num >= 2160 else (f"{res_num}P" if res_num >= 720 else "高清")
+        drive = None if is_demo else _active_drive()
+        mode = "magnet" if is_demo else (store.get_setting("mode", "") or ("115" if drive else "magnet"))
+
+        if not is_demo and auto_enq and mode == "115" and drive:
+            try:
+                task = engine.enqueue_resource(chosen["id"], drive["id"])
+                engine.wake()
+            except Exception as exc:
+                return _err_out(str(exc) if isinstance(exc, ValueError) else "提交 115 离线任务失败")
+            msg = f"已自动入库 115：《{clean_title}》（{res_label}）"
+            if as_text:
+                return Response(msg, media_type="text/plain; charset=utf-8")
+            return {
+                "ok": True,
+                "action": "queued_115",
+                "query": matched_query,
+                "title": clean_title,
+                "resource_name": chosen.get("name") or clean_title,
+                "resolution": res_num,
+                "magnet": task["magnet"],
+                "task_id": task["id"],
+                "message": msg,
+            }
+
+        try:
+            mag = chosen.get("magnet") or engine.resolve(chosen["id"])
+        except Exception as exc:
+            return _err_out(str(exc) if isinstance(exc, ValueError) else "提取高清磁力链失败")
+        msg = f"已找到《{clean_title}》（{res_label}）高清磁力链"
+        if as_text:
+            return Response(f"{msg}\n{mag}", media_type="text/plain; charset=utf-8")
+        return {
+            "ok": True,
+            "action": "magnet",
+            "query": matched_query,
+            "title": clean_title,
+            "resource_name": chosen.get("name") or clean_title,
+            "resolution": res_num,
+            "magnet": mag,
+            "message": msg,
+        }
+
+    @app.get("/api/cue/shortcut.shortcut")
+    def api_cue_shortcut_download():
+        if not shortcut_file.is_file():
+            return JSONResponse({"detail": "快捷指令文件不存在"}, status_code=404)
+        return FileResponse(
+            shortcut_file,
+            media_type="application/octet-stream",
+            filename="Cue识屏入库.shortcut",
+        )
+
     @app.get("/api/diagnostics")
     def diagnostics():
+        if is_demo:
+            return {
+                "app": "Cue",
+                "version": __version__,
+                "demo_mode": True,
+                "mode": "magnet",
+                "connections": [],
+                "subscriptions": 0,
+                "tasks_summary": {},
+                "worker_error": "",
+                "recent_events": [],
+            }
         conns = store.connections()
         return {
             "app": "Cue",

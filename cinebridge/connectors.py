@@ -679,9 +679,24 @@ def choose_candidate(title, year, candidates):
 
 
 class DoubanSource:
-    def __init__(self, http=None, sleep=time.sleep):
-        self.http = http or client()
+    def __init__(self, http=None, sleep=time.sleep, allow_truncate=False):
+        if http is None:
+            self.http = httpx.Client(
+                verify=_TLS_CTX,
+                timeout=_POOL_TIMEOUT,
+                limits=_POOL_LIMITS,
+                follow_redirects=False,
+                trust_env=False,
+                headers={
+                    "User-Agent": BROWSER_UA,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                },
+            )
+        else:
+            self.http = http
         self.sleep = sleep
+        self.allow_truncate = allow_truncate
         self.snapshot = {}
         self.nickname = ""
 
@@ -781,6 +796,11 @@ class DoubanSource:
                     raise ValueError("豆瓣分页地址异常")
                 url = next_url
                 if page + 1 == max_pages:
+                    if self.allow_truncate and status_ids:
+                        self.snapshot["visibility_gap"] = True
+                        self.snapshot["truncated"] = True
+                        verified_last_page = True
+                        break
                     raise ValueError("豆瓣分页超过限制，结果不完整")
                 self.sleep(0.5)
             if declared_total is not None and len(status_ids) != declared_total:

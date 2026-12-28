@@ -82,10 +82,33 @@ def private_file(path, value):
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
-        return Path(path).read_text().strip()
-    with os.fdopen(fd, "w") as f:
+        return Path(path).read_text(encoding="utf-8").strip()
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(value)
     return value
+
+
+def acquire_instance_lock(lock_path):
+    """Acquire a non-blocking cross-platform single-instance file lock (POSIX fcntl / Windows msvcrt)."""
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write("0")
+                fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        fh.close()
+        raise RuntimeError("该数据目录已有 Cue 实例在运行，只支持单进程部署") from None
 
 
 def safe_folder(title):
@@ -164,7 +187,8 @@ class Store:
                 db.execute("ALTER TABLE watchlist ADD COLUMN best_name TEXT NOT NULL DEFAULT ''")
             if "best_resolution" not in columns:
                 db.execute("ALTER TABLE watchlist ADD COLUMN best_resolution INTEGER NOT NULL DEFAULT 0")
-        os.chmod(self.path, 0o600)
+        with contextlib.suppress(OSError):
+            os.chmod(self.path, 0o600)
         self.cleanup_resources()
 
     def seed_public_gateway(self, url):
@@ -174,7 +198,7 @@ class Store:
             return
         if not any(c["kind"] == "gateway" for c in self.connections()):
             self.save_connection({"name": "云端检索", "kind": "gateway", "config": {"url": url, "token": ""}, "enabled": True})
-        marker.write_text(url + "\n")
+        marker.write_text(url + "\n", encoding="utf-8")
 
     @contextlib.contextmanager
     def db(self):
