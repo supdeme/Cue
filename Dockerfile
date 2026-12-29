@@ -5,7 +5,7 @@ COPY requirements.lock ./
 RUN pip install --no-cache-dir -r requirements.lock
 COPY pyproject.toml ./
 COPY cinebridge ./cinebridge
-RUN pip install --no-cache-dir --no-deps . && useradd --uid 10001 --create-home cinebridge && mkdir /data && chown cinebridge:cinebridge /data
+RUN chmod -R a+rX /app/cinebridge && pip install --no-cache-dir --no-deps . && useradd --uid 10001 --create-home cinebridge && mkdir /data && chown cinebridge:cinebridge /data
 USER cinebridge
 VOLUME /data
 EXPOSE 8766

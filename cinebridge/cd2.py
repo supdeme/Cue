@@ -5,10 +5,13 @@ Only required fields are declared; unknown protobuf fields are safely ignored.
 """
 
 import posixpath
+import threading
 from urllib.parse import urlsplit
 
 import grpc
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+from .core import normalize_cloud_path, normalize_magnet
 
 
 def _messages():
@@ -67,6 +70,7 @@ MEDIA_EXTENSIONS = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".is
 
 class CD2:
     _scan_pages = {}
+    _scan_lock = threading.Lock()
 
     def __init__(self, config, timeout=10):
         self.endpoint = config["url"]
@@ -109,18 +113,33 @@ class CD2:
         return result
 
     def prepare(self, folder):
-        parent, name = posixpath.split(folder)
-        if any(f["name"] == name and f["is_dir"] for f in self.ls(parent)):
+        norm = normalize_cloud_path(folder, default="/")
+        if norm == "/":
             return
-        result = self.call(
-            "CreateFolder", "CreateFolderRequest", "CreateFolderResult", parentPath=parent, folderName=name
-        )
-        if not result.result.success:
-            raise ValueError("CD2 创建任务目录失败，请检查目录和写入权限")
+        parts = [p for p in norm.split("/") if p]
+        cur = ""
+        for part in parts:
+            parent = cur or "/"
+            cur = f"{cur}/{part}"
+            if any(f["name"] == part and f["is_dir"] for f in self.ls(parent)):
+                continue
+            result = self.call(
+                "CreateFolder", "CreateFolderRequest", "CreateFolderResult", parentPath=parent, folderName=part
+            )
+            if not result.result.success:
+                if any(f["name"] == part and f["is_dir"] for f in self.ls(parent)):
+                    continue
+                raise ValueError("CD2 创建任务目录失败，请检查目录和写入权限")
 
     def submit(self, magnet, folder):
+        canonical_magnet, _ = normalize_magnet(magnet)
+        norm_folder = normalize_cloud_path(folder, default="/")
         result = self.call(
-            "AddOfflineFiles", "AddOfflineFileRequest", "FileOperationResult", urls=magnet, toFolder=folder
+            "AddOfflineFiles",
+            "AddOfflineFileRequest",
+            "FileOperationResult",
+            urls=canonical_magnet,
+            toFolder=norm_folder,
         )
         if not result.success:
             # Duplicate, quota and other provider errors can have side effects: reconcile first.
@@ -129,8 +148,10 @@ class CD2:
     def status(self, info_hash, folder):
         # Legacy listing reads the entire account and times out on large libraries.
         # Check recent tasks first, then resume a bounded scan across subsequent ticks.
-        key = (self.endpoint, folder, info_hash)
-        start = self._scan_pages.get(key, 1)
+        norm_folder = normalize_cloud_path(folder, default="/")
+        key = (self.endpoint, norm_folder, info_hash)
+        with self._scan_lock:
+            start = self._scan_pages.get(key, 1)
         pages = [1] + list(range(max(2, start), max(2, start) + 3))
         for page in pages:
             try:
@@ -138,18 +159,19 @@ class CD2:
                     "ListAllOfflineFiles",
                     "OfflineFileListAllRequest",
                     "OfflineFileListAllResult",
-                    path=folder,
+                    path=norm_folder,
                     page=page,
                 )
             except grpc.RpcError as exc:
                 if exc.code() != grpc.StatusCode.UNIMPLEMENTED:
                     raise
                 result = self.call(
-                    "ListOfflineFilesByPath", "FileRequest", "OfflineFileListResult", path=folder
+                    "ListOfflineFilesByPath", "FileRequest", "OfflineFileListResult", path=norm_folder
                 )
             for f in result.offlineFiles:
                 if f.infoHash.lower() == info_hash.lower():
-                    self._scan_pages.pop(key, None)
+                    with self._scan_lock:
+                        self._scan_pages.pop(key, None)
                     return {
                         "status": {0: "pending", 1: "downloading", 2: "finished", 3: "error"}.get(
                             f.status, "unknown"
@@ -158,15 +180,19 @@ class CD2:
                     }
             total = getattr(result, "pageCount", 1)
             if page >= total:
-                self._scan_pages.pop(key, None)
+                with self._scan_lock:
+                    self._scan_pages.pop(key, None)
                 break
-            if len(self._scan_pages) > 1024:
-                self._scan_pages.clear()
-            self._scan_pages[key] = page + 1
+            with self._scan_lock:
+                if len(self._scan_pages) > 1024:
+                    self._scan_pages.clear()
+                self._scan_pages[key] = page + 1
         return {"status": "unknown", "progress": 0}
 
     def media_files(self, folder):
-        found, todo, scanned = [], [(folder, 0)], set()
+        norm_folder = normalize_cloud_path(folder, default="/")
+        prefix = "/" if norm_folder == "/" else (norm_folder.rstrip("/") + "/")
+        found, todo, scanned = [], [(norm_folder, 0)], set()
         while todo:
             path, depth = todo.pop()
             if path in scanned:
@@ -175,7 +201,7 @@ class CD2:
             if len(scanned) > 200:
                 raise ValueError("媒体目录超过验证上限")
             for f in self.ls(path):
-                if not f["path"].startswith(folder.rstrip("/") + "/"):
+                if not f["path"].startswith(prefix):
                     continue
                 if f["is_dir"] and depth < 5:
                     todo.append((f["path"], depth + 1))

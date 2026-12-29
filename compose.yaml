@@ -2,6 +2,7 @@ services:
   cinebridge:
     build: .
     image: cinebridge:local
+    init: true
     restart: unless-stopped
     ports:
       - "${CUE_BIND:-0.0.0.0}:${CUE_PORT:-${CINEBRIDGE_PORT:-8766}}:8766"
@@ -21,5 +22,10 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=32m,mode=1777
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
 volumes:
   cinebridge-data:

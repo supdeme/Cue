@@ -2,7 +2,6 @@
 
 在豆瓣点一下「想看」，或按一下 iPhone 侧键，自动收 4K / 1080P 高清片。
 
-- **在线体验站（免安装即刻体验 3D 海报舞台与搜片）**：[https://cue.mukicheung.com](https://cue.mukicheung.com)
 - **有 115 网盘 + 飞牛影视**：打开手机 115 App 扫一下码，指定网盘目录，后面豆瓣点想看、手机侧键识屏或站内搜片全部自动离线入库，飞牛影视自动刮削海报墙，电视 / 投影仪 / 手机直接秒播 4K。无需安装 CloudDrive2。
 - **没有 NAS / 没有 115**：切换为「纯复制磁力」模式，界面零网盘噪点，搜片和豆瓣追更都直接出高清磁力链，一键复制或唤起本机下载器。
 
@@ -20,7 +19,7 @@ curl -fsSL https://cue.mukicheung.com/install.sh | bash
 curl -fsSL https://raw.githubusercontent.com/Mukicheung/Cue/main/scripts/install.sh | bash
 ```
 
-如果已下载本仓库压缩包，在 Mac 上也可直接双击 [`scripts/Cue-Mac启动.command`](scripts/Cue-Mac启动.command)。
+如果已下载本仓库压缩包，在 Mac 上也可直接双击 [`scripts/Cue-Mac.command`](scripts/Cue-Mac.command)（或从 Releases 下载 `Cue-Mac.zip` 解压双击）。
 
 ### 方式二：Windows 一行启动（免装 Docker、免装 Python）
 
@@ -30,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/Mukicheung/Cue/main/scripts/install
 irm https://cue.mukicheung.com/install.ps1 | iex
 ```
 
-如果已下载本仓库压缩包，解压后直接双击 [`scripts/Cue-Windows启动.bat`](scripts/Cue-Windows启动.bat) 即可。
+如果已下载本仓库压缩包，解压后直接双击 [`scripts/Cue-Windows.bat`](scripts/Cue-Windows.bat)（也可从 Releases 单独下载 `Cue-Windows.bat` 双击自动安装）。
 
 ### 方式三：飞牛 NAS（fnOS，推荐 24 小时挂机）
 
@@ -64,7 +63,7 @@ volumes:
 
 ## iPhone 侧键（Action Button）识屏自动入库
 
-在同一个局域网下用 iPhone Safari 打开 `http://你的设备局域网IP:8766`，进入右上角「**设置 → iPhone 侧键识屏入库**」点击下载官方已签名快捷指令（或直接从 Releases 下载 `Cue识屏入库.shortcut`），按提示填入你的 Cue 局域网地址并绑定到 iPhone 操作按钮或轻点背面。刷到任何电影画面按一下即可自动识别片名并入库 115。
+在同一个局域网下用 iPhone Safari 打开 `http://你的设备局域网IP:8766`，进入右上角「**设置 → iPhone 侧键识屏入库**」点击下载官方已签名快捷指令（或直接从 Releases 下载 `Cue.shortcut`），按提示填入你的 Cue 局域网地址并绑定到 iPhone 操作按钮或轻点背面。刷到任何电影画面按一下即可自动识别片名并入库 115。
 
 ## 遇到问题怎么办
 
@@ -74,3 +73,9 @@ volumes:
 
 - 所有 115 登录态、片源令牌与历史记录全部保存在你自己的设备数据目录中，并通过本地密钥加密落盘。
 - 不上传任何个人数据，不内置第三方付费源，完全免费开源。
+
+## 免责声明
+
+- **技术中立工具定位**：Cue 是一款运行于用户自有设备上的开源本地媒体库自动化管理工具，不提供任何在线播放或公共搜索网站，亦不托管、不存储、不制作、不分发任何音视频文件或种子文件。
+- **第三方索引与用户责任**：检索功能仅作为客户端网络协议转换接口，所有检索结果均源自第三方公开网络索引，项目开发者不对任何第三方内容的来源、完整性或合法性背书。
+- **合法合规使用**：本软件仅供个人技术学习与研究，以及管理用户本人合法享有著作权或属于公有领域（Public Domain / Creative Commons）的媒体内容。严禁将本软件用于任何商业用途或侵犯他人知识产权的行为，因不当使用产生的一切法律责任均由使用者自行承担。请尊重知识产权，支持正版影视作品。

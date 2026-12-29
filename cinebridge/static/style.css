@@ -393,6 +393,7 @@ body.has-dialog .dock-wrap {
   width: 100%;
   height: 100%;
   transform-style: preserve-3d;
+  pointer-events: none;
 }
 
 .cf-card {
@@ -639,6 +640,15 @@ body.has-dialog .dock-wrap {
   stroke-linecap: round;
 }
 
+input[type="search"]::-webkit-search-decoration,
+input[type="search"]::-webkit-search-cancel-button,
+input[type="search"]::-webkit-search-results-button,
+input[type="search"]::-webkit-search-results-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
 .dock-search-input {
   flex: 1 1 auto;
   min-width: 0;
@@ -647,6 +657,9 @@ body.has-dialog .dock-wrap {
   color: var(--ink-strong);
   font-size: 13.5px;
   padding: 6px 0;
+  -webkit-appearance: none;
+  appearance: none;
+  text-overflow: ellipsis;
 }
 
 .dock-search-input::placeholder {
@@ -1101,6 +1114,11 @@ body.has-dialog .dock-wrap {
   border-radius: 99px;
 }
 
+.task-progress::-moz-progress-bar {
+  background: var(--blue-bright);
+  border-radius: 99px;
+}
+
 .is-copied {
   background: rgba(52, 199, 89, 0.2) !important;
   color: #6be88b !important;
@@ -1183,6 +1201,21 @@ body.has-dialog .dock-wrap {
 .select option {
   background: #1c1b20;
   color: #f5f5f7;
+}
+
+.code-block {
+  width: 100%;
+  margin: 6px 0 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--ink-strong);
+  white-space: pre;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
 }
 
 .help {
@@ -1593,12 +1626,15 @@ dialog::backdrop {
 
 /* ---------- 提示条 ---------- */
 
-#toast {
+#toast,
+#toast[popover] {
   position: fixed;
-  left: 50%;
-  bottom: 86px;
+  inset: auto auto 86px 50%;
+  transform: translate3d(-50%, 0, 0);
+  margin: 0;
   z-index: 70;
   max-width: calc(100vw - 32px);
+  width: max-content;
   padding: 9px 17px;
   border-radius: 980px;
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -1608,7 +1644,13 @@ dialog::backdrop {
   display: inline-flex;
   align-items: center;
   gap: 12px;
+  overflow: visible;
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
+}
+
+dialog > #toast {
+  inset: auto auto 18px 50%;
+  max-width: calc(100% - 28px);
 }
 
 .toast-button {
@@ -1805,6 +1847,40 @@ dialog::backdrop {
   }
 }
 
+/* Windows 1080p @ 125%~150% DPI 缩放及 1366x768 矮宽屏防上下碰撞 */
+@media (max-height: 670px) and (min-width: 641px) {
+  .topbar-inner {
+    height: 46px;
+  }
+  .home-canvas {
+    padding-bottom: 66px;
+    gap: 8px;
+  }
+  .hero-title {
+    font-size: 25px;
+  }
+  .hero-sub {
+    margin-top: 3px;
+    font-size: 13px;
+  }
+  .cf-viewport {
+    height: 296px;
+  }
+  .cf-card {
+    width: 182px;
+    border-radius: 15px;
+  }
+  .cf-overlay-text {
+    padding: 26px 14px 14px;
+  }
+  .cf-card-title {
+    font-size: 16px;
+  }
+  .dock-wrap {
+    bottom: 12px;
+  }
+}
+
 @media (max-width: 820px) {
   .topbar-inner {
     padding: 0 18px;
@@ -1819,13 +1895,16 @@ dialog::backdrop {
   input,
   select,
   textarea,
-  .input,
-  .select,
-  .textarea,
+  input.input,
+  select.select,
+  textarea.textarea,
   .dock-search-input,
   .sheet-search-input,
   .qr-channel-select {
     font-size: 16px !important;
+  }
+  .dialog-body:focus-within {
+    padding-bottom: 132px;
   }
   .liquid-dock {
     padding: 0 12px 0 14px;
@@ -1908,11 +1987,50 @@ dialog::backdrop {
     padding: 0 11px;
     font-size: 13px;
   }
-  #toast {
-    bottom: 122px;
+  #toast,
+  #toast[popover] {
+    inset: auto auto 122px 50%;
+  }
+  dialog > #toast {
+    inset: auto auto 16px 50%;
   }
   .glass-drawer-backdrop {
-    padding: 52px 10px 114px;
+    padding: 52px 10px calc(114px + env(safe-area-inset-bottom, 0px));
+  }
+  body.has-drawer .dock-wrap {
+    opacity: 0;
+    pointer-events: none;
+    transform: translate3d(0, 14px, 0);
+  }
+  body.has-drawer .glass-drawer-backdrop {
+    padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  }
+  body.has-drawer .glass-drawer {
+    max-height: calc(100dvh - 72px);
+  }
+  body.is-demo #sync-douban-top {
+    display: none;
+  }
+  .topbar-inner {
+    padding: 0 14px;
+    gap: 8px;
+  }
+  .topbar-actions {
+    gap: 2px;
+    min-width: 0;
+  }
+  .top-status,
+  .top-link {
+    padding: 0 8px;
+    font-size: 12.5px;
+  }
+  #mode-label {
+    max-width: 132px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .dock-wrap {
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
   }
   .glass-drawer {
     max-height: calc(100dvh - 170px);
@@ -1942,8 +2060,33 @@ dialog::backdrop {
   }
 }
 
-/* 手机软键盘弹起紧凑态（零叠字、零削顶穿帮） */
-@media (max-height: 560px) {
+/* iPhone SE 等紧凑竖屏（540~700px 高）：完整保留标题与舞台呼吸感 */
+@media (max-height: 700px) and (max-width: 640px) {
+  .topbar-inner {
+    height: 48px;
+  }
+  .home-canvas {
+    padding-bottom: 96px;
+    gap: 8px;
+  }
+  .hero-title {
+    font-size: 24px;
+  }
+  .hero-sub {
+    margin-top: 4px;
+    font-size: 12.5px;
+  }
+  .cf-viewport {
+    height: 266px;
+  }
+  .cf-card {
+    width: 158px;
+    border-radius: 15px;
+  }
+}
+
+/* 极矮横屏或手机软键盘弹起紧凑态（零叠字、零削顶穿帮） */
+@media (max-height: 470px) {
   .topbar-inner {
     height: 42px;
   }
@@ -2013,7 +2156,11 @@ dialog::backdrop {
   .dialog-body {
     max-height: calc(100dvh - 76px);
   }
-  #toast {
-    bottom: 96px;
+  #toast,
+  #toast[popover] {
+    inset: auto auto 96px 50%;
+  }
+  dialog > #toast {
+    inset: auto auto 12px 50%;
   }
 }

@@ -5,11 +5,22 @@ Eliminates the need for CloudDrive2 (CD2) for everyday users while matching the 
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 import time
 
 import httpx
+
+from .connectors import _TLS_CTX
+from .core import normalize_cloud_path, normalize_magnet
+
+
+class P115AuthError(ValueError):
+    """Raised when 115 cookie/session is invalid, expired, or redirected to a login/WAF page."""
+
+
+_AUTH_ERRCODES = {99, 990001, 990002, 990009}
 
 MEDIA_EXTS = {
     ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".iso", ".wmv", ".flv", ".webm", ".rmvb"
@@ -30,6 +41,7 @@ def _http_client(cookie: str = "") -> httpx.Client:
     if cookie:
         headers["Cookie"] = cookie
     return httpx.Client(
+        verify=_TLS_CTX,
         timeout=httpx.Timeout(12.0, connect=5.0),
         follow_redirects=True,
         trust_env=False,
@@ -79,7 +91,7 @@ def qr_poll(uid: str, time_val: int, sign: str, app: str = "alipaymini") -> dict
             )
             r.raise_for_status()
             obj = r.json()
-        except httpx.TimeoutException:
+        except (httpx.HTTPError, json.JSONDecodeError):
             return {"state": "waiting", "message": "等待手机扫码"}
 
         if not obj.get("state"):
@@ -98,16 +110,24 @@ def qr_poll(uid: str, time_val: int, sign: str, app: str = "alipaymini") -> dict
         if status != 2:
             return {"state": "waiting", "message": "等待确认"}
 
-        login_r = http.post(
-            f"https://passportapi.115.com/app/1.0/{app}/1.0/login/qrcode",
-            data={"account": uid, "app": app},
-        )
-        login_r.raise_for_status()
-        login_obj = login_r.json()
+        try:
+            login_r = http.post(
+                f"https://passportapi.115.com/app/1.0/{app}/1.0/login/qrcode",
+                data={"account": uid, "app": app},
+            )
+            login_r.raise_for_status()
+            login_obj = login_r.json()
+        except Exception:
+            return {"state": "expired", "message": "115 登录确认超时，请点击刷新重试"}
         ldata = login_obj.get("data") or {}
         cookie_map = ldata.get("cookie") or {}
         if not login_obj.get("state") or not cookie_map.get("UID"):
-            raise ValueError("115 登录确认失败，请重新扫码")
+            err_hint = str(login_obj.get("error") or login_obj.get("message") or "").strip()
+            suffix = f"（{err_hint}）" if err_hint else ""
+            return {
+                "state": "expired",
+                "message": f"115 登录确认未通过{suffix}，请刷新二维码或切换登录通道重试",
+            }
         cookie_str = "; ".join(f"{k}={v}" for k, v in cookie_map.items() if v)
         user_name = str(ldata.get("user_name") or ldata.get("user_id") or "我的 115")
         user_id = str(ldata.get("user_id") or str(cookie_map.get("UID", "")).split("_")[0])
@@ -132,6 +152,7 @@ class P115Direct:
         self._uid = self._parse_uid(self.cookie)
         self._cid_cache: dict[str, str] = {"/": "0"}
         self._sign_cache: tuple[str, int, float] | None = None
+        self._task_pages_cache: dict[int, tuple[list[dict], int]] = {}
 
     def close(self):
         if self._own_http:
@@ -139,8 +160,28 @@ class P115Direct:
 
     @staticmethod
     def _parse_uid(cookie: str) -> str:
-        m = re.search(r"(?:^|;\s*)UID=([^;\s]+)", cookie)
+        m = re.search(r"(?:^|;\s*)UID=([^;\s]+)", cookie, re.I)
         return m.group(1).split("_")[0] if m else ""
+
+    @staticmethod
+    def _parse_json(r: httpx.Response, action: str) -> dict:
+        if "passport.115.com" in str(r.url):
+            raise P115AuthError("115 登录态已过期，请重新扫码绑定")
+        try:
+            obj = r.json()
+        except json.JSONDecodeError:
+            raise P115AuthError(f"{action}失败：115 登录态可能已失效或触发网页验证，请重新扫码绑定") from None
+        if not isinstance(obj, dict):
+            raise ValueError(f"{action}返回格式异常")
+        return obj
+
+    @staticmethod
+    def _err_code(obj: dict) -> int:
+        for k in ("errcode", "errno", "errNo"):
+            v = obj.get(k)
+            if v is not None and str(v).lstrip("-").isdigit():
+                return int(v)
+        return 0
 
     def _offline_sign(self) -> tuple[str, int]:
         now = time.time()
@@ -151,21 +192,21 @@ class P115Direct:
             params={"ct": "offline", "ac": "space", "_": str(int(now * 1000))},
         )
         r.raise_for_status()
-        obj = r.json()
+        obj = self._parse_json(r, "获取 115 离线签名")
         sign = str(obj.get("sign") or "")
         ts = int(obj.get("time") or int(now))
         if not sign:
-            raise ValueError("115 登录态已过期，请重新扫码绑定")
+            raise P115AuthError("115 登录态已过期，请重新扫码绑定")
         self._sign_cache = (sign, ts, now)
         return sign, ts
 
     def user_info(self) -> dict:
         r = self.http.get("https://my.115.com/", params={"ct": "ajax", "ac": "nav"})
         r.raise_for_status()
-        obj = r.json()
+        obj = self._parse_json(r, "读取 115 账号状态")
         data = obj.get("data") or {}
         if not obj.get("state"):
-            raise ValueError("115 登录已失效，请重新扫码")
+            raise P115AuthError("115 登录已失效，请重新扫码")
         space = data.get("space_info") or {}
         return {
             "ok": True,
@@ -196,8 +237,11 @@ class P115Direct:
                 },
             )
             r.raise_for_status()
-            obj = r.json()
-            if not obj.get("state") and obj.get("errNo") not in (None, 0):
+            obj = self._parse_json(r, "读取 115 目录")
+            code = self._err_code(obj)
+            if not obj.get("state") and code != 0:
+                if code in _AUTH_ERRCODES:
+                    raise P115AuthError("115 登录态已过期，请重新扫码绑定")
                 raise ValueError(f"读取 115 目录失败：{obj.get('error') or '请重新扫码登录'}")
             batch = obj.get("data") or []
             all_rows.extend(batch)
@@ -213,7 +257,7 @@ class P115Direct:
         return all_rows
 
     def _resolve_cid(self, path: str, create: bool = False) -> str:
-        norm = posixpath.normpath("/" + (path or "/").strip("/"))
+        norm = normalize_cloud_path(path or "/", default="/")
         if norm in self._cid_cache:
             return self._cid_cache[norm]
         parts = [p for p in norm.split("/") if p]
@@ -239,13 +283,15 @@ class P115Direct:
                     data={"pid": cid, "cname": part},
                 )
                 mr.raise_for_status()
-                mobj = mr.json()
+                mobj = self._parse_json(mr, "创建 115 目录")
+                if self._err_code(mobj) in _AUTH_ERRCODES:
+                    raise P115AuthError("115 登录态已过期，请重新扫码绑定")
                 if mobj.get("state") and mobj.get("cid"):
                     found = str(mobj["cid"])
                 else:
                     # Directory may already exist concurrently; re-list to find it.
                     for e in self._list_by_cid(cid, limit=500):
-                        if "fid" not in e and str(e.get("n") or "") == part:
+                        if "fid" not in e and bool(e.get("cid")) and str(e.get("n") or "") == part:
                             found = str(e["cid"])
                             break
                     if not found:
@@ -255,7 +301,7 @@ class P115Direct:
         return cid
 
     def ls(self, path: str = "/", only_dirs: bool = False) -> list[dict]:
-        norm = posixpath.normpath("/" + (path or "/").strip("/"))
+        norm = normalize_cloud_path(path or "/", default="/")
         cid = self._resolve_cid(norm, create=False)
         out = []
         for e in self._list_by_cid(cid, limit=300):
@@ -282,15 +328,16 @@ class P115Direct:
         return self.ls(path, only_dirs=True)
 
     def prepare(self, folder: str) -> str:
-        return self._resolve_cid(folder, create=True)
+        return self._resolve_cid(normalize_cloud_path(folder, default="/"), create=True)
 
     def submit(self, magnet: str, folder: str) -> None:
-        cid = self._resolve_cid(folder, create=True)
+        canonical_magnet, _ = normalize_magnet(magnet)
+        cid = self._resolve_cid(normalize_cloud_path(folder, default="/"), create=True)
         sign, ts = self._offline_sign()
         r = self.http.post(
             "https://115.com/web/lixian/?ct=lixian&ac=add_task_url",
             data={
-                "url": magnet,
+                "url": canonical_magnet,
                 "wp_path_id": cid,
                 "uid": self._uid,
                 "sign": sign,
@@ -298,37 +345,95 @@ class P115Direct:
             },
         )
         r.raise_for_status()
-        obj = r.json()
-        # errcode 10008 = task already exists (treat as idempotent success)
-        if not obj.get("state") and int(obj.get("errcode") or 0) != 10008:
+        obj = self._parse_json(r, "提交 115 离线任务")
+        code = self._err_code(obj)
+        # errcode/errno 10008 = task already exists (treat as idempotent success)
+        if not obj.get("state") and code != 10008:
+            if code in _AUTH_ERRCODES:
+                raise P115AuthError("115 登录态已过期，请重新扫码绑定")
             raise ValueError(f"115 离线添加失败：{obj.get('error_msg') or obj.get('errtype') or '请检查 115 离线配额'}")
 
-    def status(self, info_hash: str, folder: str = "") -> dict:
+    def _fetch_task_page(self, page: int) -> tuple[list[dict], int]:
+        if page in self._task_pages_cache:
+            return self._task_pages_cache[page]
         sign, ts = self._offline_sign()
+        r = self.http.post(
+            "https://115.com/web/lixian/?ct=lixian&ac=task_lists",
+            data={"page": str(page), "uid": self._uid, "sign": sign, "time": str(ts)},
+        )
+        r.raise_for_status()
+        obj = self._parse_json(r, "查询 115 离线进度")
+        if obj.get("state") is False:
+            code = self._err_code(obj)
+            if code in _AUTH_ERRCODES or not obj.get("tasks"):
+                if code in _AUTH_ERRCODES:
+                    raise P115AuthError("115 登录态已过期，请重新扫码绑定")
+                err_txt = str(obj.get("error_msg") or obj.get("error") or "").strip()
+                if "登录" in err_txt:
+                    raise P115AuthError("115 登录态已过期，请重新扫码绑定")
+                raise ValueError(f"查询 115 离线队列失败：{err_txt or '请稍后重试'}")
+        tasks = obj.get("tasks") or []
+        page_count = max(1, min(int(obj.get("page_count") or 1), 10))
+        res = (tasks, page_count)
+        self._task_pages_cache[page] = res
+        return res
+
+    def status(self, info_hash: str, folder: str = "") -> dict:
         target = (info_hash or "").lower()
-        for page in (1, 2):
-            r = self.http.post(
-                "https://115.com/web/lixian/?ct=lixian&ac=task_lists",
-                data={"page": str(page), "uid": self._uid, "sign": sign, "time": str(ts)},
-            )
-            r.raise_for_status()
-            obj = r.json()
-            tasks = obj.get("tasks") or []
+        page = 1
+        max_page = 10
+        while page <= max_page:
+            tasks, page_count = self._fetch_task_page(page)
+            max_page = min(page_count, 10)
             for t in tasks:
                 h = str(t.get("info_hash") or "").lower()
                 if h == target:
                     st = int(t.get("status", 0))
                     pct = float(t.get("percentDone") or 0)
+                    file_id = str(t.get("file_id") or t.get("delete_file_id") or "")
                     if st == 2 or pct >= 100:
-                        return {"status": "finished", "progress": 100.0}
+                        return {"status": "finished", "progress": 100.0, "file_id": file_id}
                     if st == -1:
                         return {"status": "error", "progress": pct}
                     if st == 1:
                         return {"status": "downloading", "progress": pct}
                     return {"status": "pending", "progress": pct}
-            if len(tasks) < 30:
+            if not tasks:
                 break
+            page += 1
+        if folder and self.media_files(folder):
+            return {"status": "finished", "progress": 100.0}
         return {"status": "unknown", "progress": 0.0}
+
+    def media_files_by_cid(self, cid: str, prefix: str = "") -> list[str]:
+        if not cid or cid == "0":
+            return []
+        found: list[str] = []
+
+        def walk_cid(cur_cid: str, rel_prefix: str, depth: int):
+            if depth > 5:
+                return
+            try:
+                rows = self._list_by_cid(cur_cid, limit=300)
+            except P115AuthError:
+                raise
+            except Exception:
+                return
+            for e in rows:
+                name = str(e.get("n") or "")
+                if not name:
+                    continue
+                is_dir = "fid" not in e and bool(e.get("cid"))
+                full = f"{rel_prefix}/{name}" if rel_prefix else name
+                if is_dir:
+                    walk_cid(str(e["cid"]), full, depth + 1)
+                else:
+                    ext = posixpath.splitext(name)[1].lower()
+                    if ext in MEDIA_EXTS and int(e.get("s") or 0) > 0:
+                        found.append(full)
+
+        walk_cid(str(cid), prefix.rstrip("/"), 0)
+        return found
 
     def media_files(self, folder: str) -> list[str]:
         found: list[str] = []
@@ -338,6 +443,8 @@ class P115Direct:
                 return
             try:
                 items = self.ls(path)
+            except P115AuthError:
+                raise
             except Exception:
                 return
             for it in items:
@@ -345,8 +452,8 @@ class P115Direct:
                     walk(it["path"], depth + 1)
                 else:
                     ext = posixpath.splitext(it["name"])[1].lower()
-                    if ext in MEDIA_EXTS:
+                    if ext in MEDIA_EXTS and int(it.get("size") or 0) > 0:
                         found.append(it["path"])
 
-        walk(folder, 0)
+        walk(normalize_cloud_path(folder, default="/"), 0)
         return found

@@ -13,7 +13,29 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
-from .core import magnet_hash, torrent_magnet
+from .core import VIEWER_IP_CTX, normalize_magnet, torrent_magnet
+
+
+class DoubanRateLimitError(ValueError):
+    """Raised when Douban triggers 302 sec.douban.com, 403/418/429 throttling, or a captcha page."""
+
+
+def _safe_int(val, default: int = 0) -> int:
+    if val is None or val == "":
+        return default
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_opt_int(val) -> int | None:
+    if val is None or val == "":
+        return None
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return None
 
 _POOL_LIMITS = httpx.Limits(max_keepalive_connections=10, max_connections=20, keepalive_expiry=60)
 _POOL_TIMEOUT = httpx.Timeout(22.0, connect=8.0)
@@ -131,7 +153,8 @@ def fetch_poster(url, http=None, limit=5 * 1024 * 1024):
     http = http or pooled_client()
     try:
         headers = {"Referer": "https://movie.douban.com/", "User-Agent": BROWSER_UA, "Accept": "image/*"}
-        with http.stream("GET", url, headers=headers) as response:
+        poster_timeout = httpx.Timeout(6.0, connect=3.0)
+        with http.stream("GET", url, headers=headers, timeout=poster_timeout) as response:
             if response.status_code != 200:
                 raise ValueError("海报下载失败")
             ctype = response.headers.get("content-type", "").split(";")[0].strip().lower()
@@ -159,28 +182,82 @@ def douban_cover(item):
 
 
 def parse_release(name):
-    name = re.sub(r"\.torrent$", "", name, flags=re.I)
-    match = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", name)
-    year = int(match[1]) if match else None
-    title = name[: match.start()] if match else re.split(r"(?i)\b(?:2160p|1080p|720p|s\d{2})\b", name)[0]
-    resolution = re.search(r"(?i)(2160|1080|720)p", name)
+    raw_name = re.sub(r"\.torrent$", "", name or "", flags=re.I)
+    work = raw_name
+    lead_m = re.match(r"^\s*(\d{3,6})[\s._-]+(?=[A-Za-z\u4e00-\u9fff\[【])", work)
+    if lead_m:
+        work = work[lead_m.end() :]
+
+    tech_split = re.search(
+        r"(?i)(?:^|[\s._\-\[\]【】()]|(?<=[\u4e00-\u9fff]))(2160p|4k|uhd|1080[pi]|720p|480p|blu-?ray|bdmv|remux|web-?dl|webrip|hdtv|s\d{2}(?:e\d{2})?)(?![A-Za-z0-9])",
+        work,
+    )
+    tech_pos = tech_split.start() if tech_split else len(work)
+
+    year = None
+    cut_pos = None
+    for ym in re.finditer(r"(?<!\d)((?:19|20)\d{2})(?!\d)", work):
+        yr_val = int(ym.group(1))
+        if not (1888 <= yr_val <= 2100):
+            continue
+        if ym.start() == 0:
+            # Leading year-like title such as "1917.2019.2160p" or "1917 2160p": keep title intact
+            continue
+        if ym.start() <= tech_pos + 12:
+            year = yr_val
+            cut_pos = ym.start()
+
+    if cut_pos is not None:
+        raw_title = work[:cut_pos]
+    elif tech_split and tech_split.start() > 0:
+        raw_title = work[: tech_split.start()]
+    else:
+        raw_title = work
+
+    clean_title = raw_title.replace(".", " ").strip(" ._-()[]")
+    if not clean_title:
+        clean_title = work.split(".")[0].replace("_", " ").strip(" ._-()[]") or raw_name.strip()
+
+    res_m = re.search(r"(?i)(2160|1080|720)p(?![A-Za-z0-9])", raw_name)
+    if res_m:
+        res_num = int(res_m.group(1))
+    elif re.search(
+        r"(?i)(?:^|[\s._\-\[\]【】()]|(?<=[\u4e00-\u9fff]))(?:4k|uhd)(?=$|(?![A-Za-z0-9]))",
+        raw_name,
+    ):
+        res_num = 2160
+    else:
+        res_num = 0
+
     return {
-        "title": title.replace(".", " ").strip(" ._-()[]"),
+        "title": clean_title,
         "year": year,
-        "resolution": int(resolution[1]) if resolution else 0,
-        "name": name,
+        "resolution": res_num,
+        "name": raw_name,
     }
 
 
 class AlistSource:
     _sessions = {}
+    _session_lock = threading.Lock()
 
     def __init__(self, config, http=None):
         self.config = dict(config)
         self.http = http or pooled_client()
         identity = json.dumps([config.get(k, "") for k in ("url", "username", "password", "token")])
         self.session_key = hashlib.sha256(identity.encode()).hexdigest()
-        self.token = self._sessions.get(self.session_key, config.get("token", ""))
+        with self._session_lock:
+            self.token = self._sessions.get(self.session_key, config.get("token", ""))
+
+    @staticmethod
+    def _json(resp, msg="资源源返回了非 JSON 响应，请检查服务地址"):
+        try:
+            obj = resp.json()
+        except json.JSONDecodeError:
+            raise ValueError(msg) from None
+        if not isinstance(obj, dict):
+            raise ValueError(msg)
+        return obj
 
     def api(self, path, body):
         def request():
@@ -189,24 +266,25 @@ class AlistSource:
             )
 
         r = request()
-        expired = r.status_code == 401 or (r.is_success and r.json().get("code") == 401)
+        expired = r.status_code == 401 or (r.is_success and self._json(r).get("code") == 401)
         if expired and self.config.get("username") and "password" in self.config:
             login = self.http.post(
                 self.config["url"].rstrip("/") + "/api/auth/login",
                 json={k: self.config[k] for k in ("username", "password")},
             )
             login.raise_for_status()
-            obj = login.json()
+            obj = self._json(login, "搜索服务登录响应异常，请检查服务地址")
             token = (obj.get("data") or {}).get("token")
             if obj.get("code") != 200 or not token:
                 raise ValueError("搜索服务登录已失效，请检查账号配置")
             self.token = token
-            if len(self._sessions) > 64:
-                self._sessions.clear()
-            self._sessions[self.session_key] = token
+            with self._session_lock:
+                if len(self._sessions) > 64:
+                    self._sessions.clear()
+                self._sessions[self.session_key] = token
             r = request()
         r.raise_for_status()
-        obj = r.json()
+        obj = self._json(r)
         if obj.get("code") != 200:
             raise ValueError("资源源请求失败，请检查令牌、权限和索引状态")
         return obj.get("data") or {}
@@ -264,31 +342,39 @@ class JsonSource:
 
     def search(self, query):
         headers = {"Authorization": "Bearer " + self.config["token"]} if self.config.get("token") else {}
-        data = json.loads(limited_get(self.http, self.config["url"], headers))
+        try:
+            data = json.loads(limited_get(self.http, self.config["url"], headers))
+        except json.JSONDecodeError:
+            raise ValueError("资源目录不是有效的 JSON 格式") from None
         items = data.get("items", []) if isinstance(data, dict) else data
         if not isinstance(items, list) or len(items) > 10000:
             raise ValueError("资源目录格式错误或超过 10000 条")
         result = []
         for item in items:
+            if not isinstance(item, dict):
+                continue
             if query.casefold() not in str(item.get("title", "")).casefold():
                 continue
-            magnet_hash(item.get("magnet", ""))
+            try:
+                norm_mag, _ = normalize_magnet(item.get("magnet", ""))
+            except ValueError:
+                continue
             result.append(
                 {
                     "title": str(item["title"])[:200],
                     "name": str(item.get("name", item["title"]))[:500],
-                    "year": int(item["year"]) if item.get("year") else None,
-                    "resolution": int(item.get("resolution", 0)),
-                    "size": int(item.get("size", 0)),
-                    "magnet": item["magnet"],
+                    "year": _safe_opt_int(item.get("year")),
+                    "resolution": _safe_int(item.get("resolution"), 0),
+                    "size": _safe_int(item.get("size"), 0),
+                    "magnet": norm_mag,
                     "format": "magnet",
                 }
             )
         return result
 
     def resolve(self, resource):
-        magnet_hash(resource["magnet"])
-        return resource["magnet"]
+        norm_mag, _ = normalize_magnet(resource["magnet"])
+        return norm_mag
 
 
 class GatewaySource:
@@ -301,11 +387,15 @@ class GatewaySource:
     def api(self, path, body):
         tok = (self.config.get("token") or "").strip()
         req_headers = {"Authorization": "Bearer " + tok} if tok else {}
+        viewer_ip = VIEWER_IP_CTX.get("")
+        if viewer_ip:
+            req_headers["X-Cue-Viewer-IP"] = viewer_ip
         url = self.config["url"].rstrip("/") + path
         for attempt in range(2):
             try:
                 with self.http.stream("POST", url, json=body, headers=req_headers) as response:
                     messages = {
+                        400: "搜索关键词包含不支持的字符，请换个词试试",
                         401: "网关授权已失效，请更新访问令牌",
                         410: "资源已过期，请重新搜索后再试",
                         429: "请求过于频繁，请稍后再试",
@@ -321,7 +411,10 @@ class GatewaySource:
                         raw.extend(chunk)
                         if len(raw) > 8 * 1024 * 1024:
                             raise ValueError("网关响应超过大小限制")
-                    return json.loads(raw)
+                    try:
+                        return json.loads(raw)
+                    except json.JSONDecodeError:
+                        raise ValueError("云端网关响应格式异常，请稍后重试") from None
             except (httpx.ConnectTimeout, httpx.ConnectError, httpx.RemoteProtocolError):
                 if attempt == 0:
                     time.sleep(0.15)
@@ -332,28 +425,33 @@ class GatewaySource:
 
     def search(self, query):
         data = self.api("/v1/search", {"query": query})
-        items = data.get("items")
+        items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list) or len(items) > 5000:
             raise ValueError("网关资源列表格式错误")
         result = []
         for item in items:
+            if not isinstance(item, dict):
+                continue
             if not isinstance(item.get("ref"), str) or not 1 <= len(item["ref"]) <= 8192:
                 raise ValueError("网关资源标识无效")
+            title_str = str(item.get("title") or item.get("name") or "")[:200]
+            if not title_str:
+                continue
             entry = {
-                "title": str(item["title"])[:200],
-                "name": str(item.get("name", item["title"]))[:500],
-                "year": int(item["year"]) if item.get("year") else None,
-                "resolution": int(item.get("resolution", 0)),
-                "size": int(item.get("size", 0)),
-                "torrent_bytes": int(item.get("torrent_bytes", 0)),
+                "title": title_str,
+                "name": str(item.get("name", title_str))[:500],
+                "year": _safe_opt_int(item.get("year")),
+                "resolution": _safe_int(item.get("resolution"), 0),
+                "size": _safe_int(item.get("size"), 0),
+                "torrent_bytes": _safe_int(item.get("torrent_bytes"), 0),
                 "format": "torrent",
                 "ref": item["ref"],
             }
             raw_mag = item.get("magnet")
-            if isinstance(raw_mag, str) and raw_mag.startswith("magnet:?"):
+            if isinstance(raw_mag, str) and raw_mag.strip()[:8].lower() == "magnet:?":
                 try:
-                    magnet_hash(raw_mag)
-                    entry["magnet"] = raw_mag
+                    norm_mag, _ = normalize_magnet(raw_mag)
+                    entry["magnet"] = norm_mag
                 except ValueError:
                     pass
             result.append(entry)
@@ -361,12 +459,12 @@ class GatewaySource:
 
     def resolve(self, resource):
         value = self.api("/v1/resolve", {"ref": resource["ref"]}).get("magnet", "")
-        magnet_hash(value)
-        return value
+        norm_mag, _ = normalize_magnet(value)
+        return norm_mag
 
 
 def normalize(text):
-    return re.sub(r"[^\w]", "", unicodedata.normalize("NFKC", text or "").casefold())
+    return re.sub(r"[^\w]|_", "", unicodedata.normalize("NFKC", text or "").casefold())
 
 
 def is_valid_douban_uid(uid: str) -> bool:
@@ -380,14 +478,15 @@ def is_valid_douban_uid(uid: str) -> bool:
 def _resolve_douban_shortlink(short_url: str, http=None) -> str:
     own = http is None
     client_inst = http or httpx.Client(
+        verify=_TLS_CTX,
         timeout=httpx.Timeout(5.0, connect=3.0),
         follow_redirects=False,
         trust_env=False,
         headers={"User-Agent": BROWSER_UA},
     )
     try:
-        resp = client_inst.get(short_url)
-        loc = (resp.headers.get("location") or "").strip()
+        with client_inst.stream("GET", short_url) as resp:
+            loc = (resp.headers.get("location") or "").strip()
         if not loc:
             return ""
         u = urlsplit(loc)
@@ -475,19 +574,33 @@ def _parse_cn_or_int(token: str) -> int | None:
 def _extract_seasons(text: str) -> set[int]:
     s = unicodedata.normalize("NFKC", text or "")
     seasons: set[int] = set()
+    for m in re.finditer(r"全\s*([一二两三四五六七八九十\d]{1,3})\s*季", s):
+        n = _parse_cn_or_int(m.group(1))
+        if n and 1 <= n <= 50:
+            seasons.update(range(1, n + 1))
+    for m in re.finditer(
+        r"第?\s*([一二两三四五六七八九十\d]{1,2})\s*[-~至到]\s*第?\s*([一二两三四五六七八九十\d]{1,2})\s*季",
+        s,
+    ):
+        a, b = _parse_cn_or_int(m.group(1)), _parse_cn_or_int(m.group(2))
+        if a and b and 1 <= a <= b <= 50:
+            seasons.update(range(a, b + 1))
     for m in re.finditer(r"第\s*([一二两三四五六七八九十\d]{1,3})\s*季", s):
         n = _parse_cn_or_int(m.group(1))
         if n and 1 <= n <= 50:
             seasons.add(n)
-    for m in re.finditer(r"(?i)\bS(\d{1,2})\s*[-~]\s*S?(\d{1,2})\b", s):
+    for m in re.finditer(r"(?i)(?<![A-Za-z0-9])S(\d{1,2})\s*[-~]\s*S?(\d{1,2})(?![A-Za-z0-9])", s):
         a, b = int(m.group(1)), int(m.group(2))
         if 1 <= a <= b <= 50:
             seasons.update(range(a, b + 1))
-    for m in re.finditer(r"(?i)(?:^|[\s._\-\[\]【】()])S(\d{1,2})(?:E\d{1,3}|(?=$|[\s._\-\[\]【】()]))", s):
+    for m in re.finditer(
+        r"(?i)(?:^|[\s._\-\[\]【】()]|(?<=[\u4e00-\u9fff]))S(\d{1,2})(?:E\d{1,3}|(?![A-Za-z0-9]))",
+        s,
+    ):
         n = int(m.group(1))
         if 1 <= n <= 50:
             seasons.add(n)
-    for m in re.finditer(r"(?i)\bSeason\s*(\d{1,2})\b", s):
+    for m in re.finditer(r"(?i)(?:(?<![A-Za-z0-9])|(?<=[\u4e00-\u9fff]))Season\s*(\d{1,2})(?![A-Za-z0-9])", s):
         n = int(m.group(1))
         if 1 <= n <= 50:
             seasons.add(n)
@@ -495,28 +608,50 @@ def _extract_seasons(text: str) -> set[int]:
 
 
 def _strip_season_words(text: str) -> str:
-    s = re.sub(r"第\s*[一二两三四五六七八九十\d]{1,3}\s*季", " ", text or "")
-    s = re.sub(r"(?i)\b(?:Season\s*\d{1,2}|S\d{1,2}(?:\s*[-~]\s*S?\d{1,2})?)\b", " ", s)
+    s = re.sub(r"全\s*[一二两三四五六七八九十\d]{1,4}\s*[季集话期]", " ", text or "")
+    s = re.sub(r"(?:更新?至|更至)\s*\d{1,4}\s*[集话期]", " ", s)
+    s = re.sub(
+        r"第?\s*[一二两三四五六七八九十\d]{1,2}\s*[-~至到]\s*第?\s*[一二两三四五六七八九十\d]{1,2}\s*季",
+        " ",
+        s,
+    )
+    s = re.sub(r"第\s*[一二两三四五六七八九十\d]{1,3}\s*季", " ", s)
+    s = re.sub(
+        r"(?i)(?:(?<![A-Za-z0-9])|(?<=[\u4e00-\u9fff]))(?:Season\s*\d{1,2}|S\d{1,2}(?:\s*[-~]\s*S?\d{1,2})?)(?![A-Za-z0-9])",
+        " ",
+        s,
+    )
     return re.sub(r"\s+", " ", s).strip()
 
 
 _CAND_MOD_BRACKET_RE = re.compile(
-    r"[\[【][^\]】]*(?:字幕|音轨|国语|国英|粤语|双语|简繁|中字|中英|特效|帧|高码|版本|杜比|HDR|原盘|BDMV|ISO|DIY|全\s*\d+\s*[集期话]|更至|更新|完结|集|4ksj|cmct|rarbg|dreamhd|parkhd|chd|frds|www\.|\.com|\.cn|\.net|\d+(?:\.\d+)?\s*[GGT M]B?)[^\]】]*[\]】]",
+    r"[\[【][^\]】]*(?:字幕|音轨|国语|国英|粤语|双语|简繁|中字|中英|特效|帧|高码|版本|杜比|HDR|原盘|BDMV|ISO|DIY|全\s*\d+\s*[集期话季]|更至|更新|完结|集|4ksj|cmct|rarbg|dreamhd|parkhd|chd|frds|www\.|\.com|\.cn|\.net|\d+(?:\.\d+)?\s*[GGT M]B?)[^\]】]*[\]】]",
     re.I,
 )
 _CAND_TECH_STOP_RE = re.compile(
-    r"(?i)(?:^|[\s._\-()])(?:2160p|1080p|720p|480p|UHD|ULTRAHD|Blu-?Ray|BDMV|BDRip|WEB-?DL|WEBRip|HDTV|REMUX|HEVC|AVC|x264|x265|H\.?26[45]|Atmos|TrueHD|DTS(?:-HD)?|DDP?\d|DoVi|HDR\d*\+?|120fps|60fps|Repack|Proper|Complete)\b"
+    r"(?i)(?:^|[\s._\-()]|(?<=[\u4e00-\u9fff]))(?:2160p|1080[pi]|720p|480p|4K|UHD|ULTRAHD|Blu-?Ray|BDMV|BDRip|WEB-?DL|WEBRip|HDTV|REMUX|HEVC|AVC|x264|x265|H\.?26[45]|Atmos|TrueHD|DTS(?:-HD)?|DDP?\d|DoVi|HDR\d*\+?|120fps|60fps|Repack|Proper|Complete)(?![A-Za-z0-9])"
 )
 _EDITION_SUFFIX_RE = re.compile(
     r"(?:导演剪辑版|加长版|未删减版|大师修复版|4K修复版|修复版|重制版|纪念版|终极版|剧场版)?$"
 )
 _RAW_DISC_RE = re.compile(
-    r"(?i)(?:\b(?:BDMV|ISO|BDISO|DVDISO|DISC\s*\d+)\b|蓝光原盘|蓝光\s*ISO|\.iso\b)"
+    r"(?i)(?:(?<![A-Za-z0-9])(?:BDMV|ISO|BDISO|DVDISO|DISC\s*\d+)(?![A-Za-z0-9])|蓝光原盘|蓝光\s*ISO|\.iso(?![A-Za-z0-9]))"
+)
+_SINGLE_EP_RE = re.compile(
+    r"(?i)(?:(?:(?<![A-Za-z0-9])|(?<=[\u4e00-\u9fff]))(?:S\d{1,2}E\d{1,3}(?:\s*[-~]\s*E?\d{1,3})?|EP?\s*\d{1,3})(?![A-Za-z0-9])|第\s*\d{1,4}\s*[集话期])"
+)
+_FULL_PACK_RE = re.compile(
+    r"(?i)(?:全\s*[一二两三四五六七八九十\d]{1,4}\s*[集话期季]|完结|合集|(?<![A-Za-z0-9])Complete(?![A-Za-z0-9])|(?<![A-Za-z0-9])S\d{1,2}\s*[-~]\s*S?\d{1,2}(?![A-Za-z0-9]))"
 )
 
 
 def _is_raw_disc(name: str) -> bool:
     return bool(_RAW_DISC_RE.search(name or ""))
+
+
+def _is_single_episode(name: str) -> bool:
+    text = name or ""
+    return bool(_SINGLE_EP_RE.search(text)) and not bool(_FULL_PACK_RE.search(text))
 
 
 def _extract_size_bytes(r: dict) -> int:
@@ -540,13 +675,58 @@ def _extract_resolution(r: dict) -> int:
     if res > 0:
         return res
     name = str(r.get("name") or "")
-    if re.search(r"(?i)\b(?:2160p|4k|uhd)\b", name):
+    if re.search(r"(?i)(?:(?<![A-Za-z0-9])|(?<=[\u4e00-\u9fff]))(?:2160p|4k|uhd)(?![A-Za-z0-9])", name):
         return 2160
-    if re.search(r"(?i)\b1080[pi]\b", name):
+    if re.search(r"(?i)(?:(?<![A-Za-z0-9])|(?<=[\u4e00-\u9fff]))1080[pi](?![A-Za-z0-9])", name):
         return 1080
-    if re.search(r"(?i)\b720p\b", name):
+    if re.search(r"(?i)(?:(?<![A-Za-z0-9])|(?<=[\u4e00-\u9fff]))720p(?![A-Za-z0-9])", name):
         return 720
     return 0
+
+
+def _zh_contains_equivalent_number(zh_text: str, num_token: str) -> bool:
+    digits = re.sub(r"\D", "", num_token or "")
+    if not digits:
+        return False
+    if digits in zh_text:
+        return True
+    num_val = int(digits)
+    for m in re.finditer(r"[零一二两三四五六七八九十]{1,3}", zh_text):
+        if _parse_cn_or_int(m.group(0)) == num_val:
+            return True
+    return False
+
+
+def _split_bilingual_segment(seg: str) -> list[tuple[str, str]]:
+    """Split '中文片名 English Title' pairs, including single-letter ('A Quiet Place', 'I Robot', 'X-Men')
+    and numeric-leading English titles ('十二怒汉 12 Angry Men', '三体 3 Body Problem', '100%狼 100% Wolf').
+    """
+    if not re.search(r"[\u4e00-\u9fff]", seg):
+        return []
+    pairs: list[tuple[str, str]] = []
+    # 1) Numeric-leading English translation: '<zh_prefix> <digits[%]> <English words...>'
+    m_num_en = re.match(
+        r"^(.+?[\u4e00-\u9fff季部篇）)】!?！？])\s+(\d+%?\s+[A-Za-z][A-Za-z0-9\s'&:,.\-/!?]*)$",
+        seg,
+    )
+    if m_num_en:
+        zh_p, en_p = m_num_en.group(1).strip(" :："), m_num_en.group(2).strip()
+        first_num = en_p.split()[0]
+        if len(re.findall(r"[A-Za-z]", en_p)) >= 2 and _zh_contains_equivalent_number(zh_p, first_num):
+            pairs.append((zh_p, en_p))
+
+    # 2) Letter-leading English translation (after whitespace or colon following CJK/digit/closing bracket)
+    m_en = re.match(
+        r"^(.+?[\u4e00-\u9fff\d%季部篇）)】!?！？])(?:\s+|[：:]\s*)([A-Za-z'\"][A-Za-z0-9\s'\"&:,.\-/!?]*)$",
+        seg,
+    )
+    if m_en:
+        zh_p, en_p = m_en.group(1).strip(" :："), m_en.group(2).strip()
+        if zh_p and len(re.findall(r"[A-Za-z]", en_p)) >= 2:
+            pair = (zh_p, en_p)
+            if pair not in pairs:
+                pairs.append(pair)
+    return pairs
 
 
 def _candidate_title_variants(raw_text: str, target_norm: str) -> list[str]:
@@ -564,6 +744,8 @@ def _candidate_title_variants(raw_text: str, target_norm: str) -> list[str]:
     if re.match(r"^[\[【][^\]】]+[\]】]", s):
         s = re.sub(r"^[\[【]([^\]】]+)[\]】]", r"\1 ", s, count=1)
     s = re.sub(r"[\[【][^\]】]*[\]】]", " ", s)
+    # 剥离无括号集数包尾缀（如 S01全10集 / 第一季 全10集 / 更新至12集）
+    s = re.sub(r"(?:全\s*[一二两三四五六七八九十\d]{1,4}\s*[集话期]|更新?至\s*\d{1,4}\s*[集话期])", " ", s)
     # 剥离紧贴在汉字后面的画质词（如 第九区4k -> 第九区）
     s = re.sub(
         r"(?<=[\u4e00-\u9fff])(?:4k|2160p|1080p|720p|uhd|hdr\d*\+?|dovi|bdmv|remux|bd|hd)(?=$|[\s._\-/]|[A-Za-z])",
@@ -590,16 +772,11 @@ def _candidate_title_variants(raw_text: str, target_norm: str) -> list[str]:
         if not seg:
             continue
         variants.append(seg)
-        # 若含汉字且后面紧跟英文译名段（如 "沙丘2 Dune Part Two" / "第九区 District 9"），拆分出纯中文主标题与英文主标题
-        if re.search(r"[\u4e00-\u9fff]", seg):
-            zh_split = re.search(r"(?<=[\u4e00-\u9fff\d季部篇）)】])\s+[A-Za-z]{2,}\b", seg)
-            if zh_split:
-                zh_part = seg[: zh_split.start()].strip()
-                en_part = seg[zh_split.start() :].strip()
-                if zh_part:
-                    variants.append(zh_part)
-                if en_part:
-                    variants.append(en_part)
+        for zh_part, en_part in _split_bilingual_segment(seg):
+            if zh_part:
+                variants.append(zh_part)
+            if en_part:
+                variants.append(en_part)
     # 增加剥离常见版本修饰词（如导演剪辑版/修复版）的变体，但不剥离数字/续集词
     extra: list[str] = []
     for v in variants:
@@ -629,13 +806,14 @@ def _candidate_matches(title: str, year: int | None, r: dict) -> bool:
         if c_seasons and not (1 in c_seasons and len(c_seasons) == 1) and any(x >= 2 for x in c_seasons):
             return False
 
-    # 年份校验：双方均有年份时允许 ±1 年误差（电影节首映年 vs 院线上映年），无年份剧集包兼容
+    # 年份校验：双方均有年份时允许 ±1 年误差（电影节首映年 vs 院线上映年）；跨年多季合集（S01-S05）命中目标季时放宽首季年份差
     r_year = r.get("year")
     if not r_year:
         ym = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", str(r.get("name") or ""))
         if ym and ym.group(1) not in norm_target:
             r_year = int(ym.group(1))
-    if year and r_year and abs(int(r_year) - int(year)) > 1:
+    is_multi_season_pack = bool(t_seasons and len(c_seasons) > 1 and (t_seasons & c_seasons))
+    if year and r_year and not is_multi_season_pack and abs(int(r_year) - int(year)) > 1:
         return False
 
     norm_base_target = normalize(_strip_season_words(title))
@@ -656,15 +834,20 @@ def _candidate_matches(title: str, year: int | None, r: dict) -> bool:
     return False
 
 
-def choose_candidate(title, year, candidates):
-    eligible = [r for r in candidates if _candidate_matches(title, year, r)]
+def choose_candidate(title, year, candidates, allow_single_episode: bool = True):
+    eligible = [
+        r
+        for r in candidates
+        if _candidate_matches(title, year, r)
+        and (allow_single_episode or not _is_single_episode(f"{r.get('name', '')} {r.get('title', '')}"))
+    ]
     if not eligible:
         return None
 
     def rank_key(r):
         name = f"{r.get('name', '')} {r.get('title', '')}"
         not_raw_disc = not _is_raw_disc(name)
-        not_single_ep = not bool(re.search(r"(?i)\bS\d{1,2}E\d{1,3}\b|第\s*\d+\s*集", name))
+        not_single_ep = not _is_single_episode(name)
         res = _extract_resolution(r)
         r_year = r.get("year")
         exact_year = (int(r_year) == int(year)) if (year and r_year) else False
@@ -700,6 +883,25 @@ class DoubanSource:
         self.snapshot = {}
         self.nickname = ""
 
+    def _fetch_html(self, url: str, limit: int = 2 * 1024 * 1024) -> str:
+        with self.http.stream("GET", url) as response:
+            if response.status_code in (403, 418, 429):
+                raise DoubanRateLimitError("豆瓣暂时限制访问（反爬保护），已自动退避，请稍后再试")
+            if response.is_redirect or response.status_code in (301, 302, 303, 307, 308):
+                loc = (response.headers.get("location") or "").lower()
+                if "sec.douban.com" in loc or "captcha" in loc or "misc/sorry" in loc:
+                    raise DoubanRateLimitError("豆瓣触发安全验证，已暂停同步并自动退避；请稍后再试")
+                if "accounts.douban.com" in loc or "/login" in loc or "passport" in loc:
+                    raise ValueError("豆瓣片单需要登录或未公开，请确认豆瓣主页片单对所有人可见")
+                raise ValueError("豆瓣页面发生异常跳转，已停止同步")
+            response.raise_for_status()
+            buf = bytearray()
+            for block in response.iter_bytes():
+                buf.extend(block)
+                if len(buf) > limit:
+                    raise ValueError("豆瓣页面响应超过大小限制")
+            return bytes(buf).decode("utf-8", errors="replace")
+
     def fetch(self, user_id, statuses, max_pages=100, on_preview=None):
         if not is_valid_douban_uid(user_id):
             raise ValueError("豆瓣用户 ID 格式不正确")
@@ -707,19 +909,21 @@ class DoubanSource:
         self.snapshot = {"visible": 0, "declared": 0, "visibility_gap": False}
         self.nickname = ""
         preview_emitted = False
-        for status in statuses:
+        for idx_status, status in enumerate(statuses):
             if status not in ("wish", "do", "collect"):
                 raise ValueError("未知豆瓣片单类型")
+            is_last_status = idx_status == len(statuses) - 1
             url = f"https://movie.douban.com/people/{quote(user_id)}/{status}"
             visited = set()
             status_ids = set()
+            tombstones = 0
             declared_total = None
             verified_last_page = False
             for page in range(max_pages):
                 if url in visited:
                     raise ValueError("豆瓣分页循环，结果不完整")
                 visited.add(url)
-                text = limited_get(self.http, url, limit=2 * 1024 * 1024).decode("utf-8", errors="replace")
+                text = self._fetch_html(url)
                 soup = BeautifulSoup(text, "html.parser")
                 if page == 0:
                     heading = soup.find("h1") or soup.find("title")
@@ -734,19 +938,28 @@ class DoubanSource:
                         if nick and nick != "我":
                             self.nickname = nick[:60]
                 if re.search(r"captcha|安全验证|异常请求|访问豆瓣的方式有点像机器人", text, re.I):
-                    raise ValueError("豆瓣要求验证，已停止同步；请稍后在豆瓣处理")
-                containers = soup.select(".item")
+                    raise DoubanRateLimitError("豆瓣要求验证，已停止同步；请稍后在豆瓣处理")
+                containers = soup.select(".grid-view .item, .list-view .item") or soup.select(".item")
                 count = 0
+                page_tombstones = 0
                 for item in containers:
-                    a = item.select_one('.title a[href*="/subject/"]')
+                    a = item.select_one('.title a[href*="/subject/"], a[href*="/subject/"]')
                     if not a:
+                        item_txt = item.get_text(" ", strip=True)
+                        if re.search(r"条目不存在|已不存在|已删除|不可见|私密", item_txt) or (
+                            soup.select_one(".grid-view, .list-view") and not item.select_one(".title a")
+                        ):
+                            tombstones += 1
+                            page_tombstones += 1
+                            self.snapshot["visibility_gap"] = True
+                            continue
                         raise ValueError("豆瓣条目解析不完整，未更新基线")
                     match = re.search(r"/subject/(\d+)/", a.get("href", ""))
                     if not match:
                         raise ValueError("豆瓣条目 ID 无效")
                     titles = [v.strip() for v in a.get_text(" ", strip=True).split(" / ")]
                     intro = item.select_one(".intro")
-                    year = re.search(r"(?<!\d)((?:19|20)\d{2})(?:-|\b)", intro.get_text() if intro else "")
+                    year = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", intro.get_text() if intro else "")
                     items.setdefault(
                         match[1],
                         {
@@ -764,12 +977,21 @@ class DoubanSource:
                     )
                     status_ids.add(match[1])
                     count += 1
-                if not count and not (soup.select_one(".grid-view") or "还没有" in text or "尚未" in text):
+                if (
+                    not count
+                    and not page_tombstones
+                    and not (soup.select_one(".grid-view") or "还没有" in text or "尚未" in text)
+                ):
                     raise ValueError("无法读取豆瓣公开片单，未更新基线")
                 next_link = soup.select_one('.next a[href], a[rel="next"][href]')
-                if on_preview and not preview_emitted and (page >= 2 or not next_link):
+                if on_preview and not preview_emitted and (page >= 2 or (not next_link and is_last_status)):
                     preview_emitted = True
-                    on_preview(list(items.values()), dict(self.snapshot), self.nickname, not bool(next_link))
+                    on_preview(
+                        list(items.values()),
+                        dict(self.snapshot),
+                        self.nickname,
+                        not bool(next_link) and is_last_status,
+                    )
                 if not next_link:
                     paginator = soup.select_one(".paginator .thispage[data-total-page]")
                     if paginator:
@@ -780,6 +1002,8 @@ class DoubanSource:
                             raise ValueError("豆瓣分页信息不完整") from None
                         if current_page != page + 1 or current_page != total_pages:
                             raise ValueError("豆瓣分页提前结束，结果不完整")
+                        verified_last_page = True
+                    elif page == 0 and tombstones > 0:
                         verified_last_page = True
                     break
                 next_url = urljoin(url, next_link["href"])
@@ -796,7 +1020,7 @@ class DoubanSource:
                     raise ValueError("豆瓣分页地址异常")
                 url = next_url
                 if page + 1 == max_pages:
-                    if self.allow_truncate and status_ids:
+                    if self.allow_truncate and (status_ids or tombstones):
                         self.snapshot["visibility_gap"] = True
                         self.snapshot["truncated"] = True
                         verified_last_page = True
@@ -804,7 +1028,12 @@ class DoubanSource:
                     raise ValueError("豆瓣分页超过限制，结果不完整")
                 self.sleep(0.5)
             if declared_total is not None and len(status_ids) != declared_total:
-                if not verified_last_page or len(status_ids) > declared_total or not status_ids:
+                accounted = len(status_ids) + tombstones
+                if (
+                    not verified_last_page
+                    or len(status_ids) > declared_total
+                    or accounted == 0
+                ):
                     raise ValueError("豆瓣页面总数与已解析条目不一致，结果不完整；未更新基线")
                 self.snapshot["visibility_gap"] = True
             self.snapshot["declared"] += declared_total if declared_total is not None else len(status_ids)

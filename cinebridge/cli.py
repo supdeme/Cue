@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import contextlib
 import getpass
 import json
 import os
@@ -86,12 +87,20 @@ def parser():
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            reconf(encoding="utf-8", errors="replace")
     args = parser().parse_args()
     directory = Path(args.data)
     if args.command in ("serve", "token"):
-        from .core import Store
+        from .core import Store, detect_lan_ip
 
-        store = Store(directory)
+        try:
+            store = Store(directory)
+        except PermissionError as exc:
+            print(f"启动失败：{exc}", file=sys.stderr)
+            raise SystemExit(1) from None
         if args.command == "token":
             print(store.token)
             return
@@ -99,17 +108,36 @@ def main():
 
         from .app import create_app
 
-        print(f"Cue → http://{args.host}:{args.port}", flush=True)
+        pid_path = store.directory / "serve.pid"
+        my_pid = str(os.getpid())
+        with contextlib.suppress(OSError):
+            pid_path.write_text(my_pid + "\n", encoding="utf-8")
+
+        if args.host in ("0.0.0.0", "::"):
+            print(f"Cue (本机) -> http://127.0.0.1:{args.port}", flush=True)
+            lan_ip = detect_lan_ip()
+            if lan_ip:
+                print(f"Cue (局域网) -> http://{lan_ip}:{args.port}", flush=True)
+        else:
+            print(f"Cue -> http://{args.host}:{args.port}", flush=True)
         print("本地模式，无需登录", flush=True)
-        uvicorn.run(
-            create_app(directory), host=args.host, port=args.port, access_log=False, log_level="warning"
-        )
+        try:
+            uvicorn.run(
+                create_app(directory), host=args.host, port=args.port, access_log=False, log_level="warning"
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                if pid_path.exists() and pid_path.read_text(encoding="utf-8").strip() == my_pid:
+                    pid_path.unlink()
         return
     try:
         token = os.environ.get("CINEBRIDGE_TOKEN")
         if not token:
             token_path = Path(os.environ.get("CINEBRIDGE_TOKEN_FILE", str(directory / "admin.token")))
-            token = token_path.read_text(encoding="utf-8").strip() if token_path.exists() else ""
+            try:
+                token = token_path.read_text(encoding="utf-8").strip() if token_path.exists() else ""
+            except OSError as exc:
+                raise ValueError(f"无法读取令牌文件：{token_path}") from exc
         with httpx.Client(
             base_url=args.url,
             headers={"Authorization": "Bearer " + token} if token else {},
@@ -148,9 +176,14 @@ def main():
             elif cmd == "import":
                 body = {"title": args.title, "magnet": args.magnet or "", "year": args.year}
                 if args.torrent:
-                    if args.torrent.stat().st_size > 8 * 1024 * 1024:
-                        raise ValueError("种子文件超过 8 MiB")
-                    body["torrent"] = base64.b64encode(args.torrent.read_bytes()).decode()
+                    try:
+                        st = args.torrent.stat()
+                        if st.st_size > 8 * 1024 * 1024:
+                            raise ValueError("种子文件超过 8 MiB")
+                        raw_t = args.torrent.read_bytes()
+                    except OSError as exc:
+                        raise ValueError(f"无法读取本地种子文件：{args.torrent}") from exc
+                    body["torrent"] = base64.b64encode(raw_t).decode()
                 result = request("/import", body)
             elif cmd == "download":
                 result = request("/tasks", {"resource_id": args.resource_id, "downloader_id": args.to})
@@ -161,10 +194,15 @@ def main():
                 )
             elif cmd == "connections":
                 if args.action == "import":
-                    if args.file.stat().st_size > 16384:
-                        raise ValueError("授权文件过大")
                     try:
-                        bundle = json.loads(args.file.read_text(encoding="utf-8"))
+                        st = args.file.stat()
+                        if st.st_size > 16384:
+                            raise ValueError("授权文件过大")
+                        raw_bundle = args.file.read_text(encoding="utf-8")
+                    except OSError as exc:
+                        raise ValueError(f"无法读取本地授权文件：{args.file}") from exc
+                    try:
+                        bundle = json.loads(raw_bundle)
                         if (
                             not isinstance(bundle, dict)
                             or not isinstance(bundle.get("url"), str)
@@ -183,13 +221,15 @@ def main():
                         },
                     )
                 elif args.action == "add":
-                    secret = (
-                        args.token_file.read_text(encoding="utf-8").strip()
-                        if args.token_file
-                        else ""
-                        if args.no_token
-                        else getpass.getpass("服务访问令牌：")
-                    )
+                    if args.token_file:
+                        try:
+                            secret = args.token_file.read_text(encoding="utf-8").strip()
+                        except OSError as exc:
+                            raise ValueError(f"无法读取令牌文件：{args.token_file}") from exc
+                    elif args.no_token:
+                        secret = ""
+                    else:
+                        secret = getpass.getpass("服务访问令牌：")
                     result = request(
                         "/connections",
                         {
@@ -237,6 +277,13 @@ def main():
                         print("部分资源源搜索失败，请检查连接", file=sys.stderr)
                 else:
                     print(json.dumps(result, ensure_ascii=False, indent=2))
-    except (ValueError, OSError, httpx.HTTPError):
-        print("操作失败：请检查参数与本地服务连接。可用 --help 查看命令。", file=sys.stderr)
+    except ValueError as exc:
+        msg = str(exc).strip() or "请检查参数与本地服务连接"
+        print(f"操作失败：{msg}", file=sys.stderr)
+        raise SystemExit(1) from None
+    except EOFError:
+        print("操作失败：当前终端无法交互输入令牌，请改用 --token-file 或 --no-token。", file=sys.stderr)
+        raise SystemExit(1) from None
+    except (OSError, httpx.HTTPError):
+        print("操作失败：无法连接本地服务，请确认 Cue 已启动并检查参数。可用 --help 查看命令。", file=sys.stderr)
         raise SystemExit(1) from None

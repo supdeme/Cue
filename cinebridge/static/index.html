@@ -2,12 +2,12 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <meta name="theme-color" content="#16100b" />
     <title>Cue · 想看电影？Cue 一下就好</title>
     <meta name="application-name" content="Cue" />
     <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/style.css?v=2.0.5" />
   </head>
   <body>
     <canvas id="ambient-canvas" class="ambient-canvas" aria-hidden="true"></canvas>
@@ -44,7 +44,7 @@
 
     <main id="content" class="stage-shell"></main>
 
-    <nav class="dock-wrap" id="dock-wrap" aria-label="搜片与片单控制栏">
+    <nav class="dock-wrap" id="dock-wrap" aria-label="搜片与片单控制栏" hidden>
       <div class="liquid-dock">
         <form class="dock-search" id="search-form" role="search">
           <svg class="dock-search-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -119,13 +119,13 @@
       <div id="dialog-content"></div>
     </dialog>
 
-    <div id="toast" role="status" hidden>
+    <div id="toast" popover="manual" role="status" hidden>
       <span id="toast-text"></span>
       <button id="toast-action" class="toast-button" type="button" hidden></button>
       <button id="toast-close" class="toast-button" type="button" hidden>关闭</button>
     </div>
 
     <div id="announcer" class="sr-only" aria-live="polite"></div>
-    <script src="/static/app.js" defer></script>
+    <script src="/static/app.js?v=2.0.5" defer></script>
   </body>
 </html>
