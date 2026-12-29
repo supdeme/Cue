@@ -1,0 +1,85 @@
+name: Manual repair Cue mirror
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: Mukicheung/Cue
+      TARGET: supdeme/Cue
+      TAG: v2.0.0
+    steps:
+      - name: Verify and replace changed upstream assets
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          UPSTREAM = os.environ["UPSTREAM"]
+          TARGET = os.environ["TARGET"]
+          TAG = os.environ["TAG"]
+          MANIFEST = "fork-autosync-manifest.json"
+
+          def gh(*args):
+              result = subprocess.run(["gh", *map(str, args)], text=True, capture_output=True)
+              if result.returncode:
+                  raise RuntimeError((result.stderr or result.stdout).strip())
+              return result.stdout
+
+          def api(endpoint):
+              return json.loads(gh("api", endpoint))
+
+          def digest(path):
+              value = hashlib.sha256()
+              with path.open("rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      value.update(chunk)
+              return "sha256:" + value.hexdigest()
+
+          upstream = api(f"repos/{UPSTREAM}/releases/tags/{TAG}")
+          target = api(f"repos/{TARGET}/releases/tags/{TAG}")
+          expected_title = f"{UPSTREAM.rsplit('/', 1)[1]} {TAG}（自动镜像备份）"
+          if target.get("name") != expected_title or target.get("draft"):
+              raise RuntimeError("target release is not the expected published auto mirror")
+
+          upstream_assets = {asset["name"]: asset for asset in upstream["assets"]}
+          target_assets = {asset["name"]: asset for asset in target["assets"]}
+          extras = sorted(set(target_assets) - set(upstream_assets) - {MANIFEST})
+          if extras:
+              raise RuntimeError("unexpected target-only assets: " + ", ".join(extras))
+
+          with tempfile.TemporaryDirectory(prefix="cue-repair-") as temp:
+              stage = Path(temp)
+              gh("release", "download", TAG, "--repo", UPSTREAM, "--dir", stage, "--pattern", "*", "--clobber")
+              changed = []
+              for name, asset in sorted(upstream_assets.items()):
+                  path = stage / name
+                  actual_digest = digest(path) if path.is_file() else ""
+                  if path.stat().st_size != int(asset["size"]) or actual_digest != asset.get("digest"):
+                      raise RuntimeError("upstream download verification failed: " + name)
+                  current = target_assets.get(name)
+                  if current is None or current.get("size") != asset.get("size") or current.get("digest") != asset.get("digest"):
+                      changed.append(path)
+              print("verified upstream assets:", ", ".join(sorted(upstream_assets)))
+              print("replacing target assets:", ", ".join(path.name for path in changed))
+              gh("release", "upload", TAG, *map(str, changed), "--repo", TARGET, "--clobber")
+
+          verified = api(f"repos/{TARGET}/releases/tags/{TAG}")
+          verified_assets = {asset["name"]: asset for asset in verified["assets"]}
+          for name, asset in upstream_assets.items():
+              got = verified_assets.get(name)
+              if not got or got.get("size") != asset.get("size") or got.get("state") != "uploaded" or got.get("digest") != asset.get("digest"):
+                  raise RuntimeError("remote verification failed: " + name)
+          print("manual Cue mirror repair verified")
+          PY
