@@ -113,3 +113,58 @@ def test_public_gateway_seeded_once(tmp_path):
     store.delete_connection(gateways[0]["id"])
     store.seed_public_gateway("https://gateway.example")
     assert not [c for c in store.connections() if c["kind"] == "gateway"]
+
+
+def test_builtin_gateway_failover_and_fake_ip_proxy_fallback(monkeypatch):
+    calls = []
+
+    class FakeDirectClient:
+        def stream(self, method, url, json=None, headers=None):
+            calls.append(("direct", url))
+            if "cue-api.nyork.cn" in url:
+                raise httpx.ConnectError("blocked by ISP")
+            return httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda r: httpx.Response(
+                        200,
+                        json={"items": [{"title": "Dune 2", "name": "Dune.2.2160p", "ref": "ref-123456"}]},
+                    )
+                )
+            ).stream(method, url, json=json, headers=headers)
+
+    monkeypatch.setattr(connectors, "_PREFERRED_GATEWAY_BASE", "https://cue-api.nyork.cn")
+    monkeypatch.setattr(connectors, "_classify_resolved_ip", lambda h: "")
+    monkeypatch.setattr(connectors, "_discover_system_http_proxy", lambda allow_port_probe=False: "")
+    src = connectors.GatewaySource({"url": "https://cue-api.nyork.cn"})
+    src.http = FakeDirectClient()
+    src._custom_http = False
+    res = src.search("沙丘2")
+    assert len(res) == 1 and res[0]["title"] == "Dune 2"
+    assert calls[0][1].startswith("https://cue-api.nyork.cn/")
+    assert calls[1][1].startswith("https://cue.mukicheung.com/")
+    assert connectors._PREFERRED_GATEWAY_BASE == "https://cue.mukicheung.com"
+
+    # Now simulate Clash Fake-IP (198.18.0.55): should immediately use proxy client
+    proxy_calls = []
+
+    class FakeProxyClient:
+        def stream(self, method, url, json=None, headers=None):
+            proxy_calls.append(("proxy", url))
+            return httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda r: httpx.Response(
+                        200,
+                        json={"items": [{"title": "Interstellar", "name": "Interstellar.2160p", "ref": "ref-999"}]},
+                    )
+                )
+            ).stream(method, url, json=json, headers=headers)
+
+    monkeypatch.setattr(connectors, "_classify_resolved_ip", lambda h: "fake_ip")
+    monkeypatch.setattr(connectors, "_discover_system_http_proxy", lambda allow_port_probe=False: "http://127.0.0.1:7897")
+    monkeypatch.setattr(connectors, "_get_proxy_client", lambda p, ua="": FakeProxyClient())
+    src2 = connectors.GatewaySource({"url": "https://cue-api.nyork.cn"})
+    src2.http = FakeDirectClient()
+    src2._custom_http = False
+    res2 = src2.search("星际穿越")
+    assert len(res2) == 1 and res2[0]["title"] == "Interstellar"
+    assert proxy_calls and proxy_calls[0][0] == "proxy"

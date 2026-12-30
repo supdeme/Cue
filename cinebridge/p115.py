@@ -12,7 +12,7 @@ import time
 
 import httpx
 
-from .connectors import _TLS_CTX
+from .connectors import _TLS_CTX, _classify_resolved_ip, _discover_system_http_proxy
 from .core import normalize_cloud_path, normalize_magnet
 
 
@@ -32,7 +32,7 @@ BROWSER_UA = (
 QR_APPS = ("alipaymini", "wechatmini", "tv", "qandroid", "web", "115ios", "115android")
 
 
-def _http_client(cookie: str = "") -> httpx.Client:
+def _http_client(cookie: str = "", host_hint: str = "qrcodeapi.115.com") -> httpx.Client:
     headers = {
         "User-Agent": BROWSER_UA,
         "Accept": "application/json, text/plain, */*",
@@ -40,11 +40,15 @@ def _http_client(cookie: str = "") -> httpx.Client:
     }
     if cookie:
         headers["Cookie"] = cookie
+    proxy_url = ""
+    if _classify_resolved_ip(host_hint) == "fake_ip":
+        proxy_url = _discover_system_http_proxy(allow_port_probe=True)
     return httpx.Client(
         verify=_TLS_CTX,
         timeout=httpx.Timeout(12.0, connect=5.0),
         follow_redirects=True,
         trust_env=False,
+        proxy=proxy_url or None,
         headers=headers,
     )
 

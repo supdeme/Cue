@@ -14,3 +14,13 @@ data/
 *.log
 .DS_Store
 artifacts/
+packaging/**/.cache/
+packaging/**/build/
+packaging/fnos/wheels/
+packaging/fnos/bootstrap/
+packaging/fnos/app/src/
+packaging/fnos/app/ICON*.PNG
+packaging/fnos/app/ui/images/*.png
+packaging/macos/assets/*.png
+packaging/macos/assets/*.icns
+packaging/windows/*.ico

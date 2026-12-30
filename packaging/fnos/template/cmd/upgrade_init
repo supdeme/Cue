@@ -1,0 +1,8 @@
+#!/bin/bash
+set -Eeuo pipefail
+if [ -z "${TRIM_APPDEST:-}" ] || [ ! -r "$TRIM_APPDEST/bin/common.sh" ]; then
+    exit 0
+fi
+. "$TRIM_APPDEST/bin/common.sh"
+require_paths
+stop_package_service

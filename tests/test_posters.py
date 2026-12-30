@@ -26,9 +26,71 @@ GRID = """<h1>测试想看的电影(3)</h1><div class="grid-view">
 def test_douban_parses_cover_and_rejects_untrusted_hosts():
     src = DoubanSource(httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, text=GRID))))
     items = {i["subject_id"]: i for i in src.fetch("me", ["wish"])}
+    assert items["1"]["title"] == "One"
+    assert items["2"]["title"] == "Two"
+    assert items["3"]["title"] == "Three"
     assert items["1"]["cover"] == "https://img9.doubanio.com/view/photo/m_ratio_poster/public/p123.jpg"
     assert items["2"]["cover"].startswith("https://img1.doubanio.com/")
     assert items["3"]["cover"] == ""
+
+
+def test_douban_real_dom_and_empty_title_self_heal(tmp_path):
+    real_dom = """<h1>牧之想看的电影(2)</h1><div class="grid-view">
+    <div class="item comment-item">
+      <div class="pic">
+        <a class="nbg" href="https://movie.douban.com/subject/36829541/" title="可能的爱">
+          <img alt="可能的爱" src="https://img9.doubanio.com/view/photo/s_ratio_poster/public/p2919.jpg"/>
+        </a>
+      </div>
+      <div class="info"><ul>
+        <li class="title"><a href="https://movie.douban.com/subject/36829541/"><em>可能的爱 / 가능한 사랑</em> / Possible Love</a></li>
+        <li class="intro">2026-05-01(韩国) / 李沧东</li>
+        <li><span class="date">2026-12-28</span></li>
+      </ul></div>
+    </div>
+    <div class="item comment-item">
+      <div class="pic">
+        <a class="nbg" href="https://movie.douban.com/subject/26647117/" title="暴裂无声">
+          <img alt="暴裂无声" src="https://img2.doubanio.com/view/photo/s_ratio_poster/public/p2517333671.jpg"/>
+        </a>
+      </div>
+      <div class="info"><ul>
+        <li class="title"><a href="https://movie.douban.com/subject/26647117/"></a></li>
+        <li class="intro">2018-04-04(中国大陆)</li>
+      </ul></div>
+    </div>
+    </div>"""
+    src = DoubanSource(httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, text=real_dom))))
+    fetched = src.fetch("me", ["wish"])
+    by_id = {x["subject_id"]: x for x in fetched}
+    assert by_id["36829541"]["title"] == "可能的爱"
+    assert by_id["36829541"]["year"] == 2026
+    assert by_id["26647117"]["title"] == "暴裂无声"
+
+    # Simulate an already-installed v2.0.0 user database with empty title=""
+    store = Store(tmp_path)
+    sub = store.save_subscription(
+        {
+            "id": "sub1",
+            "name": "豆瓣",
+            "user_id": "me",
+            "statuses": ["wish"],
+            "initialized": True,
+            "last_attempt": 9999999999.0,
+        }
+    )
+    eng = Engine(store)
+    with store.write_db() as db:
+        db.execute(
+            "INSERT INTO watchlist(id,subscription_id,subject_id,title,year,status,cover) "
+            "VALUES ('w1','sub1','36829541','',2026,'baseline','')"
+        )
+    eng._arm_empty_title_repair()
+    assert store.subscription("sub1")["last_attempt"] == 0
+    eng.ingest(sub["id"], fetched)
+    healed = {r["subject_id"]: r for r in store.watchlist()}
+    assert healed["36829541"]["title"] == "可能的爱"
+    assert healed["36829541"]["status"] == "baseline"
 
 
 @pytest.mark.parametrize(

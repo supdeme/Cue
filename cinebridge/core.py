@@ -2,6 +2,7 @@ import base64
 import contextlib
 import contextvars
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -16,7 +17,7 @@ import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -34,6 +35,26 @@ _TRUSTED_V6_NETS = (
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
 )
+_DOCKER_BRIDGE_NET = ipaddress.ip_network("172.16.0.0/12")
+_LAN_V4_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+)
+_LAN_V6_NETS = (ipaddress.ip_network("fc00::/7"),)
+_LOCAL_HOST_SUFFIXES = (
+    ".local",
+    ".lan",
+    ".home",
+    ".internal",
+    ".arpa",
+    ".ts.net",
+    ".localhost",
+)
+_SAFE_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
+REMOTE_PBKDF2_ITERATIONS = 200_000
+REMOTE_SESSION_TTL = 30 * 86400
 
 
 def is_trusted_proxy_ip(raw_ip: str) -> bool:
@@ -74,6 +95,21 @@ def extract_viewer_ip(client_ip: str, x_forwarded_for: str) -> str:
     return valid_ips[-1] if valid_ips else ""
 
 
+def is_container_env(
+    dockerenv_path: str | Path = "/.dockerenv",
+    containerenv_path: str | Path = "/run/.containerenv",
+    cgroup_path: str | Path = "/proc/1/cgroup",
+) -> bool:
+    with contextlib.suppress(OSError):
+        if Path(dockerenv_path).exists() or Path(containerenv_path).exists():
+            return True
+    with contextlib.suppress(OSError):
+        cgroup_raw = Path(cgroup_path).read_text(encoding="utf-8", errors="ignore").lower()
+        if any(token in cgroup_raw for token in ("docker", "containerd", "kubepods", "lxc")):
+            return True
+    return False
+
+
 def detect_lan_ip() -> str:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -82,11 +118,100 @@ def detect_lan_ip() -> str:
         addr = ipaddress.ip_address(ip)
         if addr.is_loopback or addr.is_unspecified:
             return ""
+        if isinstance(addr, ipaddress.IPv4Address) and addr in _DOCKER_BRIDGE_NET and is_container_env():
+            return ""
         return ip
     except (OSError, ValueError):
         return ""
     finally:
         s.close()
+
+
+def parse_host_header(raw_host: str) -> tuple[str, int | None]:
+    raw = (raw_host or "").strip()
+    if not raw or any(ch in raw for ch in ("/", "\\", "?", "#", "@", " ", "\t", "\r", "\n")):
+        return "", None
+    try:
+        parsed = urlsplit(f"http://{raw}")
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        port = parsed.port
+    except ValueError:
+        return "", None
+    return host, port
+
+
+def is_external_host(raw_host: str) -> bool:
+    raw = (raw_host or "").strip()
+    if not raw:
+        return False
+    host, _ = parse_host_header(raw)
+    if not host:
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        return not is_trusted_proxy_ip(str(addr))
+    except ValueError:
+        pass
+    if host in ("localhost", "testserver", "testclient"):
+        return False
+    if "." not in host:
+        return not bool(_SAFE_HOSTNAME_RE.fullmatch(host))
+    if host.endswith(_LOCAL_HOST_SUFFIXES):
+        return False
+    return True
+
+
+def is_usable_lan_host(hostname: str, in_container: bool | None = None) -> bool:
+    h = (hostname or "").strip().lower().rstrip(".")
+    if not h or h in ("localhost", "testserver", "testclient", "0.0.0.0", "::", "::1"):
+        return False
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        if not _SAFE_HOSTNAME_RE.fullmatch(h):
+            return False
+        if "." not in h:
+            return True
+        return h.endswith(_LOCAL_HOST_SUFFIXES)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback or addr.is_unspecified:
+        return False
+    container_flag = is_container_env() if in_container is None else in_container
+    if isinstance(addr, ipaddress.IPv4Address):
+        if container_flag and addr in _DOCKER_BRIDGE_NET:
+            return False
+        return any(addr in net for net in _LAN_V4_NETS)
+    return any(addr in net for net in _LAN_V6_NETS)
+
+
+def hash_remote_password(password: str, salt: bytes | None = None) -> str:
+    pw = (password or "").strip()
+    if not (4 <= len(pw) <= 128):
+        raise ValueError("个人访问密码长度须在 4 至 128 位之间")
+    salt_bytes = salt if salt is not None else secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt_bytes, REMOTE_PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${salt_bytes.hex()}${dk.hex()}"
+
+
+def verify_remote_password(password: str, stored_hash: str) -> bool:
+    cand = (password or "").strip()
+    if not cand or len(cand) > 256 or not stored_hash:
+        return False
+    parts = stored_hash.split("$")
+    if len(parts) != 3 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        salt = bytes.fromhex(parts[1])
+        expected_dk = bytes.fromhex(parts[2])
+    except ValueError:
+        return False
+    if not salt or not expected_dk:
+        return False
+    actual_dk = hashlib.pbkdf2_hmac("sha256", cand.encode("utf-8"), salt, REMOTE_PBKDF2_ITERATIONS)
+    return hmac.compare_digest(actual_dk, expected_dk)
 
 
 def is_safe_user_error(exc: BaseException) -> bool:
@@ -424,6 +549,73 @@ class Store:
     def all_settings(self):
         with self.db() as db:
             return {r[0]: r[1] for r in db.execute("SELECT key,value FROM settings")}
+
+    def has_remote_password(self) -> bool:
+        return bool(self.get_setting("remote_password_hash", ""))
+
+    def set_remote_password(self, password: str) -> str:
+        pw_hash = hash_remote_password(password)
+        new_secret = secrets.token_hex(32)
+        with self.write_db() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES ('remote_password_hash', ?)",
+                (pw_hash,),
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES ('remote_auth_secret', ?)",
+                (new_secret,),
+            )
+        return new_secret
+
+    def clear_remote_password(self) -> str:
+        new_secret = secrets.token_hex(32)
+        with self.write_db() as db:
+            db.execute("DELETE FROM settings WHERE key='remote_password_hash'")
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES ('remote_auth_secret', ?)",
+                (new_secret,),
+            )
+        return new_secret
+
+    def check_remote_password(self, password: str) -> bool:
+        stored = self.get_setting("remote_password_hash", "")
+        if not stored:
+            return False
+        return verify_remote_password(password, stored)
+
+    def sign_remote_session(self, now: float | None = None, ttl: int = REMOTE_SESSION_TTL) -> str:
+        secret = self.get_setting("remote_auth_secret", "")
+        if not secret:
+            secret = secrets.token_hex(32)
+            self.set_setting("remote_auth_secret", secret)
+        base_ts = int(time.time() if now is None else now)
+        exp = base_ts + int(ttl)
+        sig = hmac.new(secret.encode("utf-8"), f"cue-remote:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{exp}.{sig}"
+
+    def verify_remote_session(self, token: str, now: float | None = None) -> bool:
+        if not token or "." not in token:
+            return False
+        with self.db() as db:
+            rows = dict(
+                db.execute(
+                    "SELECT key, value FROM settings WHERE key IN ('remote_password_hash', 'remote_auth_secret')"
+                ).fetchall()
+            )
+        if not rows.get("remote_password_hash") or not rows.get("remote_auth_secret"):
+            return False
+        exp_str, _, sig_str = token.partition(".")
+        if not exp_str.isdigit() or not sig_str:
+            return False
+        exp = int(exp_str)
+        cur_ts = int(time.time() if now is None else now)
+        if exp <= cur_ts or exp > cur_ts + REMOTE_SESSION_TTL + 86400:
+            return False
+        secret = rows["remote_auth_secret"]
+        expected_sig = hmac.new(
+            secret.encode("utf-8"), f"cue-remote:{exp}".encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(sig_str, expected_sig)
 
     def save_connection(self, obj):
         from urllib.parse import urlsplit

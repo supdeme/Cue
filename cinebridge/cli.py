@@ -94,7 +94,7 @@ def main():
     args = parser().parse_args()
     directory = Path(args.data)
     if args.command in ("serve", "token"):
-        from .core import Store, detect_lan_ip
+        from .core import Store, detect_lan_ip, is_container_env
 
         try:
             store = Store(directory)
@@ -118,6 +118,11 @@ def main():
             lan_ip = detect_lan_ip()
             if lan_ip:
                 print(f"Cue (局域网) -> http://{lan_ip}:{args.port}", flush=True)
+            elif is_container_env():
+                print(
+                    f"Cue (容器模式) -> 请在浏览器打开 http://<你的NAS局域网IP>:{args.port}（请勿使用 172.17/18 等容器内部 IP）",
+                    flush=True,
+                )
         else:
             print(f"Cue -> http://{args.host}:{args.port}", flush=True)
         print("本地模式，无需登录", flush=True)

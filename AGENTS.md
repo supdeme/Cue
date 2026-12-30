@@ -1,6 +1,6 @@
 # AGENTS.md · Cue AI 二次开发契约
 
-把本仓库拖进你的 AI 编程工具（Antigravity / Cursor / Claude Code / Codex）时，AI 可通过本文件快速定位核心模块并安全扩展功能。
+把本仓库拖进你的 AI 编程工具（Antigravity / Cursor / Codex）时，AI 可通过本文件快速定位核心模块并安全扩展功能。
 
 ## 一、设计约束
 

@@ -22,12 +22,23 @@ MIRROR_BASE="${MIRROR_BASE%/}"
 MIRROR_HOST="${MIRROR_BASE#https://}"
 MIRROR_HOST="${MIRROR_HOST#http://}"
 MIRROR_HOST="${MIRROR_HOST%/}"
+TARGET_VERSION="2.0.3"
 url="http://127.0.0.1:${PORT}"
+
+local_health_body() {
+  curl --noproxy '*' -fsS --connect-timeout 2 --max-time 3 "${url}/healthz" 2>/dev/null || true
+}
 
 local_health_ok() {
   local body
-  body="$(curl --noproxy '*' -fsS --connect-timeout 2 --max-time 3 "${url}/healthz" 2>/dev/null || true)"
+  body="$(local_health_body)"
   [[ "$body" == *'"app"'* && "$body" == *'"Cue"'* ]]
+}
+
+local_version_current() {
+  local body
+  body="$(local_health_body)"
+  [[ "$body" == *"\"version\":\"${TARGET_VERSION}\""* || "$body" == *"\"version\": \"${TARGET_VERSION}\""* ]]
 }
 
 port_in_use() {
@@ -54,6 +65,11 @@ detect_lan_ip() {
   fi
   printf '%s' "$ip"
 }
+
+if [[ "$FORCE_UPDATE" != "1" ]] && local_health_ok && ! local_version_current; then
+  echo "检测到修复更新 Cue v${TARGET_VERSION}，正在自动热升级..."
+  FORCE_UPDATE="1"
+fi
 
 if [[ "$FORCE_UPDATE" != "1" ]]; then
   if local_health_ok; then
@@ -189,6 +205,9 @@ stop_existing_cue() {
 
 if [[ -f ./compose.yaml && -f ./pyproject.toml ]] && grep -q 'name = "cinebridge"' ./pyproject.toml; then
   install_dir="$PWD"
+  if [[ "$FORCE_UPDATE" != "1" ]] && ! grep -q "version = \"${TARGET_VERSION}\"" ./pyproject.toml; then
+    FORCE_UPDATE="1"
+  fi
   if [[ "$FORCE_UPDATE" == "1" ]]; then
     echo "正在更新当前目录 Cue 至最新版本..."
     fetch_latest_source "$install_dir" || echo "提示：在线拉取更新未成功，将继续使用当前本地代码启动。"
@@ -197,6 +216,9 @@ else
   CUE_REPO="${CUE_REPO:-Mukicheung/Cue}"
   [[ "$CUE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo '无效仓库名称' >&2; exit 1; }
   install_dir="${CUE_INSTALL_DIR:-$HOME/cue}"
+  if [[ -f "$install_dir/pyproject.toml" && "$FORCE_UPDATE" != "1" ]] && ! grep -q "version = \"${TARGET_VERSION}\"" "$install_dir/pyproject.toml"; then
+    FORCE_UPDATE="1"
+  fi
   if [[ ! -f "$install_dir/pyproject.toml" || "$FORCE_UPDATE" == "1" ]]; then
     echo "正在获取 Cue 最新正式版..."
     if ! fetch_latest_source "$install_dir" "$CUE_REPO"; then

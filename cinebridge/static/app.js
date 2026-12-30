@@ -1045,6 +1045,9 @@
       payload = null;
     }
     if (!res.ok) {
+      if ((res.status === 401 || res.status === 403) && payload && payload.auth_required) {
+        window.location.reload();
+      }
       const msg = (payload && payload.detail) || `请求失败（${res.status}）`;
       const err = new Error(msg);
       err.status = res.status;
@@ -1313,7 +1316,8 @@
       .map((w) => `${w.id}:${w.status}:${w.task_id || ""}:${w.best_magnet ? 1 : 0}`)
       .join("|");
     const srcs = (data.sources || []).map((s) => `${s.id}:${s.enabled}`).join(",");
-    return `${data.mode}|${data.has_source}|${data.setup_done}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
+    const remoteFlag = `${Boolean(data.remote_password_enabled)}:${Boolean(data.is_external_request)}:${data.lan_url || ""}`;
+    return `${data.mode}|${data.has_source}|${data.setup_done}|${remoteFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
   }
 
   /* ---------- 数据源构建（4K 精选 & 我的片单） ---------- */
@@ -3238,28 +3242,25 @@
 
   /* ---------- 设置弹窗 ---------- */
 
-  function isNonLoopbackLanHost(host) {
+  function isLoopbackHost(host) {
     const h = String(host || "").trim().toLowerCase();
-    if (!h || h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h === "0.0.0.0") {
-      return false;
+    return !h || h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h === "0.0.0.0";
+  }
+
+  function resolveLanBaseUrl(d) {
+    if (!isLoopbackHost(window.location.hostname)) {
+      const curOrigin = String(window.location.origin || "").trim().replace(/\/+$/, "");
+      if (curOrigin && /^https?:\/\//i.test(curOrigin)) return curOrigin;
     }
-    if (
-      /^(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})$/.test(
-        h
-      )
-    ) {
-      return true;
-    }
-    return h.endsWith(".local") || h.endsWith(".lan");
+    const fromApi = String(d?.lan_url || "").trim().replace(/\/+$/, "");
+    if (fromApi && /^https?:\/\//i.test(fromApi)) return fromApi;
+    return "";
   }
 
   function resolveLanShortcutUrl(d) {
-    const fromApi = String(d?.lan_url || "").trim().replace(/\/+$/, "");
-    if (fromApi && /^https?:\/\//i.test(fromApi)) return fromApi;
-    if (isNonLoopbackLanHost(window.location.hostname)) {
-      return String(window.location.origin || "").replace(/\/+$/, "");
-    }
-    return "";
+    const base = resolveLanBaseUrl(d);
+    if (!base) return "";
+    return base.endsWith("/api/cue/shortcut") ? base : `${base}/api/cue/shortcut`;
   }
 
   function snapshotSettingsFormDrafts() {
@@ -3269,6 +3270,7 @@
       advOpen: Boolean(adv?.open),
       doubanInput: $("#settings-douban-input", dialogContent)?.value,
       doubanEnabled: $("#settings-douban-enabled", dialogContent)?.checked,
+      remotePassword: $("#remote-access-password", dialogContent)?.value,
       srcKind: $("#src-kind", dialogContent)?.value,
       srcName: $("#src-name", dialogContent)?.value,
       srcUrl: $("#src-url", dialogContent)?.value,
@@ -3289,6 +3291,7 @@
     }
     const pairs = [
       ["#settings-douban-input", snap.doubanInput],
+      ["#remote-access-password", snap.remotePassword],
       ["#src-kind", snap.srcKind],
       ["#src-name", snap.srcName],
       ["#src-url", snap.srcUrl],
@@ -3594,17 +3597,17 @@ volumes:
                 const lanRowHtml = lanUrl
                   ? `
           <div class="input-row" style="margin-bottom:10px;">
-            <input class="input num" type="text" readonly value="${esc(lanUrl)}" aria-label="本机局域网服务地址" />
+            <input class="input num" type="text" readonly value="${esc(lanUrl)}" aria-label="快捷指令识屏接口地址" />
             <button type="button" class="primary btn-sm" data-action="copy-lan-url" data-url="${esc(lanUrl)}">复制地址</button>
           </div>
           `
-                  : `<p class="help" style="margin:0 0 10px;">地址格式：<code>http://你的电脑或NAS局域网IP:${esc(window.location.port || "8766")}</code>（切勿填 <code>127.0.0.1</code> 或 <code>localhost</code>）。</p>`;
+                  : `<p class="help" style="margin:0 0 10px;">地址格式：<code>http://你的电脑或NAS局域网IP:${esc(window.location.port || "8766")}/api/cue/shortcut</code>（请用局域网 IP 打开本页后复制，切勿填 <code>127.0.0.1</code> 或 <code>localhost</code>）。</p>`;
                 return `
         <section class="setting-group">
           <div class="setting-head">
             <h3 class="setting-title">3. iPhone 侧键识屏入库（Action Button / 轻点背面）</h3>
           </div>
-          <p class="step-desc" style="margin-top:0;">在同一个 Wi-Fi 下安装快捷指令并填入下方局域网地址（<strong>切勿填 <code>127.0.0.1</code> 或 <code>localhost</code></strong>）；刷到电影画面按一下侧键即可自动识屏入库。</p>
+          <p class="step-desc" style="margin-top:0;">在同一个 Wi-Fi 下安装快捷指令并粘贴下方接口地址（<strong>切勿填 <code>127.0.0.1</code> 或 <code>localhost</code></strong>）；刷到电影画面按一下侧键即可自动识屏入库。</p>
           ${lanRowHtml}
           <div class="btn-row">
             <a class="secondary btn-sm" href="/api/cue/shortcut.shortcut" download="Cue.shortcut" style="text-decoration:none;">下载 iPhone 识屏快捷指令</a>
@@ -3614,6 +3617,51 @@ volumes:
               })()
             : ""
         }
+
+        <section class="setting-group">
+          <div class="setting-head">
+            <h3 class="setting-title">${d.shortcut_available ? "4" : "3"}. 外网访问保护</h3>
+            <span class="badge ${d.remote_password_enabled ? "blue" : ""}">${
+              d.remote_password_enabled ? "局域网免密 · 外网凭密码访问" : "局域网免密 · 外网已自动拦截"
+            }</span>
+          </div>
+          <p class="step-desc" style="margin-top:0;">${
+            d.remote_password_enabled
+              ? "家庭局域网与 Tailscale 设备始终免密直开；公网或外部域名访问须验证密码（外网调用快捷指令可在接口地址后附加 ?key=你的密码）。"
+              : "家庭局域网与 Tailscale 设备始终免密直开；公网访问默认自动拦截，设置个人访问密码后方可从外部网络远程访问。"
+          }</p>
+          <form id="remote-access-form" class="stack">
+            <div class="input-row">
+              <input
+                id="remote-access-password"
+                class="input"
+                type="password"
+                minlength="4"
+                maxlength="128"
+                autocomplete="new-password"
+                placeholder="${d.remote_password_enabled ? "输入新密码（至少 4 位）" : "设置个人访问密码（至少 4 位）"}"
+                aria-label="个人访问密码"
+              />
+              <button type="submit" id="remote-access-save-btn" class="primary btn-sm">${
+                d.remote_password_enabled ? "修改密码" : "保存密码"
+              }</button>
+            </div>
+            ${
+              d.remote_password_enabled
+                ? `
+            <div class="btn-row" style="margin-top:2px;">
+              <button type="button" class="ghost btn-sm" data-action="disable-remote-access">关闭外网访问（恢复拦截）</button>
+              ${
+                d.is_external_request
+                  ? `<button type="button" class="text-link danger" data-action="remote-logout">退出当前设备登录</button>`
+                  : ""
+              }
+            </div>
+            `
+                : ""
+            }
+          </form>
+        </section>
 
         <details class="advanced-drawer" ${openAdvanced ? "open" : ""}>
           <summary>高级设置与 AI 排障</summary>
@@ -4295,7 +4343,33 @@ volumes:
         }, 200);
       } else if (action === "copy-lan-url") {
         const url = btn.dataset.url || resolveLanShortcutUrl(state.data);
-        copySyncNow(url, "已复制本机局域网地址，可在 iPhone 快捷指令中直接粘贴", btn);
+        copySyncNow(url, "已复制快捷指令接口地址，可在 iPhone 快捷指令中直接粘贴", btn);
+      } else if (action === "disable-remote-access") {
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const wasExternal = Boolean(state.data?.is_external_request);
+          await api("/api/cue/remote-access", { method: "POST", body: { enabled: false, password: "" } });
+          if (wasExternal) {
+            window.location.replace("/");
+            return;
+          }
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ preserveDrafts: true });
+          showToast("已关闭外网访问，恢复公网自动拦截");
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
+      } else if (action === "remote-logout") {
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          await api("/api/auth/logout", { method: "POST" });
+          window.location.replace("/");
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
       } else if (action === "copy-deploy-cmd") {
         const which = btn.dataset.cmd;
         const txt = which === "win" ? DEMO_CMD_WIN : which === "fnos" ? DEMO_CMD_FNOS : DEMO_CMD_MAC;
@@ -4686,6 +4760,34 @@ volumes:
           submitBtn.textContent = origLabel;
         }
         showToast(sanitizeUserErrorMessage(err, "豆瓣保存失败"));
+      }
+    } else if (form.id === "remote-access-form") {
+      e.preventDefault();
+      const pwInput = $("#remote-access-password");
+      const password = (pwInput?.value || "").trim();
+      if (password.length < 4 || password.length > 128) {
+        showToast("个人访问密码长度须在 4 至 128 位之间");
+        pwInput?.focus();
+        return;
+      }
+      const submitBtn = $("#remote-access-save-btn");
+      if (submitBtn?.disabled) return;
+      const hadPassword = Boolean(state.data?.remote_password_enabled);
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        await api("/api/cue/remote-access", {
+          method: "POST",
+          body: { enabled: true, password },
+        });
+        if (pwInput) pwInput.value = "";
+        await loadState({ silent: true });
+        refreshLiveSurfaces();
+        if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ preserveDrafts: true });
+        showToast(hadPassword ? "个人访问密码已更新，旧登录设备已失效" : "外网访问密码已保存");
+      } catch (err) {
+        showToast(sanitizeUserErrorMessage(err, "保存访问密码失败"));
+      } finally {
+        if (submitBtn?.isConnected) submitBtn.disabled = false;
       }
     } else if (form.id === "add-source-form") {
       e.preventDefault();

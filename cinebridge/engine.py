@@ -1,4 +1,5 @@
 import contextlib
+import inspect
 import json
 import os
 import re
@@ -415,6 +416,20 @@ class Engine:
                         "UPDATE watchlist SET cover=? WHERE subscription_id=? AND subject_id=? AND cover!=?",
                         (cover, sid, item["subject_id"], cover),
                     )
+                if item.get("title"):
+                    # Backfill empty titles from v2.0.0 Douban selector bug without altering baseline/status.
+                    db.execute(
+                        "UPDATE watchlist SET title=?, year=COALESCE(year, ?) "
+                        "WHERE subscription_id=? AND subject_id=? "
+                        "AND (title IS NULL OR TRIM(title)='' OR title='未命名影片')",
+                        (item["title"], item.get("year"), sid, item["subject_id"]),
+                    )
+                    db.execute(
+                        "UPDATE watchlist SET last_search=0 "
+                        "WHERE subscription_id=? AND subject_id=? AND status='waiting' "
+                        "AND (best_magnet IS NULL OR best_magnet='')",
+                        (sid, item["subject_id"]),
+                    )
             if finalize_init:
                 latest_sub.update(
                     initialized=True,
@@ -472,7 +487,22 @@ class Engine:
 
         source = DoubanSource(allow_truncate=True)
         try:
-            items = source.fetch(user_id, statuses)
+            def _on_sync_preview(preview_items, preview_snap, preview_nick, is_complete):
+                if not is_complete:
+                    with self.lock:
+                        if self.store.subscription(sid):
+                            self.ingest(
+                                sid,
+                                preview_items,
+                                snapshot=preview_snap,
+                                finalize_init=False,
+                                nickname=preview_nick,
+                            )
+
+            if "on_preview" in inspect.signature(source.fetch).parameters:
+                items = source.fetch(user_id, statuses, on_preview=_on_sync_preview)
+            else:
+                items = source.fetch(user_id, statuses)
             with self.lock:
                 if self.store.subscription(sid):
                     self.ingest(
@@ -688,8 +718,32 @@ class Engine:
                             (short_retry_ts, item["id"]),
                         )
 
+    def _arm_empty_title_repair(self):
+        """Reset sync cooldown on startup for subscriptions whose watchlist has v2.0.0 empty titles."""
+        with self.store.write_db() as db:
+            broken_sids = [
+                r[0]
+                for r in db.execute(
+                    "SELECT DISTINCT subscription_id FROM watchlist "
+                    "WHERE title IS NULL OR TRIM(title)='' OR title='未命名影片'"
+                ).fetchall()
+                if r and r[0]
+            ]
+            for bsid in broken_sids:
+                row = db.execute("SELECT data FROM subscriptions WHERE id=?", (bsid,)).fetchone()
+                if not row:
+                    continue
+                with contextlib.suppress(ValueError):
+                    sub = json.loads(row[0])
+                    if isinstance(sub, dict):
+                        sub["last_attempt"] = 0
+                        sub["backoff_until"] = 0
+                        db.execute("UPDATE subscriptions SET data=? WHERE id=?", (json.dumps(sub), bsid))
+
     def run(self):
         self.store.recover()
+        with contextlib.suppress(Exception):
+            self._arm_empty_title_repair()
         while not self.stop_event.is_set():
             try:
                 self.tick()

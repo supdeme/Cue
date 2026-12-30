@@ -1,4 +1,5 @@
 import base64
+import hmac
 import os
 import posixpath
 import re
@@ -14,7 +15,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import ClientDisconnect
@@ -30,17 +31,22 @@ from .connectors import (
     parse_release,
 )
 from .core import (
+    REMOTE_SESSION_TTL,
     VIEWER_IP_CTX,
     Store,
     acquire_instance_lock,
     clean_folder_title,
     detect_lan_ip,
     extract_viewer_ip,
+    is_container_env,
+    is_external_host,
     is_safe_user_error,
     is_trusted_proxy_ip,
+    is_usable_lan_host,
     magnet_hash,
     normalize_cloud_path,
     normalize_magnet,
+    parse_host_header,
     torrent_magnet,
 )
 from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, Engine
@@ -49,6 +55,236 @@ from .p115 import P115Direct, qr_image, qr_poll, qr_start
 
 class DemoModeBlocked(Exception):
     """Raised when a mutating or private endpoint is invoked on the public demo site."""
+
+
+REMOTE_COOKIE_NAME = "cue_remote_session"
+AUTH_MAX_ATTEMPTS = 8
+AUTH_COOLDOWN_SECONDS = 60.0
+AUTH_WINDOW_SECONDS = 300.0
+_DUP_SHORTCUT_RE = re.compile(r"^(?:/api/cue/shortcut){2,}$")
+_DUP_SHORTCUT_BYTES_RE = re.compile(rb"^(?:/api/cue/shortcut){2,}$")
+
+
+def is_external_request(request: Request) -> bool:
+    client_ip = (request.client.host if request.client else "") or ""
+    if not is_trusted_proxy_ip(client_ip):
+        return True
+    if (request.headers.get("cf-ray") or "").strip() or (request.headers.get("cf-connecting-ip") or "").strip():
+        return True
+    for hdr_name in ("true-client-ip", "x-real-ip", "x-forwarded-for"):
+        raw_val = (request.headers.get(hdr_name) or "").strip()
+        if not raw_val:
+            continue
+        parts = [p.strip().strip("[]") for p in raw_val.split(",") if p.strip()]
+        if not parts or any(not is_trusted_proxy_ip(p) for p in parts):
+            return True
+    if is_external_host(request.headers.get("host", "")):
+        return True
+    return False
+
+
+_GATE_BASE_CSS = """
+:root {
+  color-scheme: light dark;
+  --font: "Source Han Sans SC", "思源黑体", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  --bg: #0c0c0e;
+  --card: #16161a;
+  --border: rgba(255, 255, 255, 0.1);
+  --ink: #f5f5f7;
+  --sub: rgba(245, 245, 247, 0.68);
+  --muted: rgba(245, 245, 247, 0.46);
+  --input-bg: rgba(255, 255, 255, 0.06);
+  --input-border: rgba(255, 255, 255, 0.14);
+  --blue: #0071e3;
+  --blue-hover: #0077ed;
+  --danger: #ff453a;
+  --shadow: 0 24px 64px rgba(0, 0, 0, 0.46);
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f5f5f7;
+    --card: #ffffff;
+    --border: rgba(0, 0, 0, 0.08);
+    --ink: #1d1d1f;
+    --sub: #515154;
+    --muted: #86868b;
+    --input-bg: #f5f5f7;
+    --input-border: rgba(0, 0, 0, 0.14);
+    --danger: #d70015;
+    --shadow: 0 18px 48px rgba(0, 0, 0, 0.08);
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+.card {
+  width: min(440px, 100%);
+  padding: 36px 32px 32px;
+  border-radius: 22px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 20px;
+}
+.brand svg { width: 22px; height: 22px; flex: none; }
+.brand-arc { fill: none; stroke: currentColor; stroke-width: 3.1; stroke-linecap: round; }
+.brand-play { fill: currentColor; }
+h1 {
+  margin: 0 0 12px;
+  font-size: 22px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+p {
+  margin: 0;
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--sub);
+}
+.path-pill {
+  display: inline-block;
+  padding: 1px 7px;
+  margin: 0 2px;
+  border-radius: 6px;
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+form {
+  margin-top: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+input[type="password"] {
+  width: 100%;
+  height: 44px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--input-border);
+  background: var(--input-bg);
+  color: var(--ink);
+  font: inherit;
+  font-size: 16px;
+  outline: none;
+  transition: border-color 0.2s ease;
+}
+input[type="password"]:focus {
+  border-color: var(--blue);
+}
+button {
+  height: 44px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--blue);
+  color: #ffffff;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.2s ease, opacity 0.2s ease;
+}
+button:hover { background: var(--blue-hover); }
+button:disabled { opacity: 0.55; cursor: not-allowed; }
+.err {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--danger);
+}
+.err[hidden] { display: none !important; }
+.foot {
+  margin-top: 18px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+"""
+
+_BRAND_SVG = (
+    '<div class="brand" aria-label="Cue">'
+    '<svg viewBox="0 0 36 36" aria-hidden="true">'
+    '<path class="brand-arc" d="M15.5 8.5a9.5 9.5 0 1 0 0 19" />'
+    '<path class="brand-play" d="m19.5 11.5 10 6.5-10 6.5z" />'
+    "</svg>"
+    "<span>Cue</span>"
+    "</div>"
+)
+
+
+def _render_external_blocked_html() -> str:
+    return f"""<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <title>Cue · 外网访问已受保护</title>
+    <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+    <style>{_GATE_BASE_CSS}</style>
+  </head>
+  <body>
+    <main class="card">
+      {_BRAND_SVG}
+      <h1>Cue · 外网访问已受保护</h1>
+      <p>Cue 是个人私有影音工具，默认仅在家庭局域网与 Tailscale 内免密使用。如需通过公网或域名远程访问，请先在局域网打开 Cue，进入 设置 -&gt; 外网访问保护 设置你的个人访问密码。</p>
+      <p class="foot">家庭局域网与 Tailscale 设备直连不受影响，打开即用。</p>
+    </main>
+  </body>
+</html>"""
+
+
+def _render_external_login_html() -> str:
+    return f"""<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <title>Cue · 外网访问验证</title>
+    <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+    <style>{_GATE_BASE_CSS}</style>
+  </head>
+  <body>
+    <main class="card">
+      {_BRAND_SVG}
+      <h1>输入个人访问密码</h1>
+      <p>当前正通过外部网络访问你的私有 Cue 实例，验证密码后将在本设备保持 30 天登录。</p>
+      <form id="cue-unlock-form" action="/api/auth/login" method="post">
+        <input
+          id="cue-password"
+          type="password"
+          name="password"
+          placeholder="输入个人访问密码"
+          autocomplete="current-password"
+          aria-label="个人访问密码"
+          autofocus
+          required
+        />
+        <p id="cue-auth-error" class="err" role="alert" hidden></p>
+        <button id="cue-unlock-btn" type="submit">解锁进入</button>
+      </form>
+    </main>
+    <script src="/static/auth.js" defer></script>
+  </body>
+</html>"""
 
 
 _UI_NOISE_RE = re.compile(
@@ -206,6 +442,15 @@ class RetryOptions(Model):
     confirm_not_submitted: bool = False
 
 
+class AuthLoginBody(Model):
+    password: str = Field(default="", max_length=256)
+
+
+class RemoteAccessBody(Model):
+    enabled: bool
+    password: str = Field(default="", max_length=256)
+
+
 class Subscription(Model):
     id: str | None = None
     name: str = Field(min_length=1, max_length=100)
@@ -295,7 +540,113 @@ def create_app(
         title="Cue", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
     )
     app.state.store, app.state.engine = store, engine
+    auth_guard_lock = threading.Lock()
+    auth_failures: dict[str, dict[str, float | int]] = {}
+    app.state.auth_failures = auth_failures
     static = Path(__file__).parent / "static"
+
+    def _auth_client_key(request: Request) -> str:
+        client_ip = (request.client.host if request.client else "") or "unknown"
+        if not is_trusted_proxy_ip(client_ip):
+            return client_ip
+        viewer = extract_viewer_ip(client_ip, request.headers.get("x-forwarded-for", ""))
+        if viewer:
+            return viewer
+        for hdr_name in ("cf-connecting-ip", "true-client-ip", "x-real-ip"):
+            val = (request.headers.get(hdr_name) or "").split(",")[0].strip().strip("[]")
+            if val:
+                return val
+        return client_ip
+
+    def _auth_is_locked(ip_key: str) -> bool:
+        now = time.time()
+        with auth_guard_lock:
+            entry = auth_failures.get(ip_key)
+            if not entry:
+                return False
+            locked_until = float(entry.get("locked_until", 0.0))
+            if locked_until > now:
+                return True
+            if locked_until > 0.0 or now - float(entry.get("last_fail", 0.0)) > AUTH_WINDOW_SECONDS:
+                auth_failures.pop(ip_key, None)
+            return False
+
+    def _auth_record_failure(ip_key: str) -> None:
+        now = time.time()
+        with auth_guard_lock:
+            if len(auth_failures) >= 1024 and ip_key not in auth_failures:
+                stale_keys = [
+                    k
+                    for k, v in auth_failures.items()
+                    if float(v.get("locked_until", 0.0)) <= now
+                    and now - float(v.get("last_fail", 0.0)) > AUTH_WINDOW_SECONDS
+                ]
+                for k in stale_keys or list(auth_failures.keys())[:256]:
+                    auth_failures.pop(k, None)
+            entry = auth_failures.get(ip_key)
+            if not entry or now - float(entry.get("last_fail", 0.0)) > AUTH_WINDOW_SECONDS:
+                entry = {"count": 0, "locked_until": 0.0, "last_fail": now}
+                auth_failures[ip_key] = entry
+            count = int(entry.get("count", 0)) + 1
+            entry["last_fail"] = now
+            if count >= AUTH_MAX_ATTEMPTS:
+                entry["count"] = 0
+                entry["locked_until"] = now + AUTH_COOLDOWN_SECONDS
+            else:
+                entry["count"] = count
+
+    def _auth_clear_failures(ip_key: str) -> None:
+        with auth_guard_lock:
+            auth_failures.pop(ip_key, None)
+
+    def _is_https_request(request: Request) -> bool:
+        if request.url.scheme == "https":
+            return True
+        client_ip = (request.client.host if request.client else "") or ""
+        if is_trusted_proxy_ip(client_ip):
+            xfp = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+            if xfp == "https":
+                return True
+        return False
+
+    def _set_remote_session_cookie(response: Response, request: Request) -> None:
+        tok = store.sign_remote_session()
+        response.set_cookie(
+            key=REMOTE_COOKIE_NAME,
+            value=tok,
+            max_age=REMOTE_SESSION_TTL,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            path="/",
+        )
+
+    def _extract_bearer_token(request: Request) -> str:
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        if auth_hdr[:7].lower() == "bearer ":
+            return auth_hdr[7:].strip()
+        return ""
+
+    def _has_valid_admin_token(request: Request) -> bool:
+        if is_demo or not store.token:
+            return False
+        bearer = _extract_bearer_token(request)
+        if not bearer:
+            return False
+        return hmac.compare_digest(bearer.encode("utf-8"), store.token.encode("utf-8"))
+
+    def _has_valid_remote_cookie(request: Request) -> bool:
+        raw_cookie = (request.cookies.get(REMOTE_COOKIE_NAME) or "").strip()
+        return bool(raw_cookie) and store.verify_remote_session(raw_cookie)
+
+    def _extract_shortcut_password(request: Request) -> str:
+        q_key = (request.query_params.get("key") or "").strip()
+        if q_key:
+            return q_key
+        h_pw = (request.headers.get("x-cue-password") or "").strip()
+        if h_pw:
+            return h_pw
+        return _extract_bearer_token(request)
 
     def _is_same_origin(request: Request, origin: str) -> bool:
         sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
@@ -336,15 +687,21 @@ def create_app(
         async def __call__(self, scope, receive, send):
             if scope.get("type") == "http":
                 raw_path = scope.get("path", "")
-                if "//" in raw_path:
+                norm_path = re.sub(r"/+", "/", raw_path) if "//" in raw_path else raw_path
+                if _DUP_SHORTCUT_RE.fullmatch(norm_path):
+                    norm_path = "/api/cue/shortcut"
+                if norm_path != raw_path:
                     scope = dict(scope)
-                    scope["path"] = re.sub(r"/+", "/", raw_path)
+                    scope["path"] = norm_path
                     if "raw_path" in scope and isinstance(scope["raw_path"], (bytes, bytearray)):
                         rp_bytes = bytes(scope["raw_path"])
                         q_idx = rp_bytes.find(b"?")
                         p_part = rp_bytes[:q_idx] if q_idx >= 0 else rp_bytes
                         q_part = rp_bytes[q_idx:] if q_idx >= 0 else b""
-                        scope["raw_path"] = re.sub(rb"/+", b"/", p_part) + q_part
+                        norm_p_bytes = re.sub(rb"/+", b"/", p_part)
+                        if _DUP_SHORTCUT_BYTES_RE.fullmatch(norm_p_bytes):
+                            norm_p_bytes = b"/api/cue/shortcut"
+                        scope["raw_path"] = norm_p_bytes + q_part
             await self.app(scope, receive, send)
 
     @app.middleware("http")
@@ -352,12 +709,14 @@ def create_app(
         client_ip = (request.client.host if request.client else "") or ""
         viewer_ip = extract_viewer_ip(client_ip, request.headers.get("x-forwarded-for", ""))
         ctx_tok = VIEWER_IP_CTX.set(viewer_ip)
+        response: Response | None = None
         try:
-            if request.url.path.startswith("/api/"):
+            req_path = request.url.path
+            if req_path.startswith("/api/"):
                 origin = request.headers.get("origin")
                 if origin and not _is_same_origin(request, origin):
-                    return JSONResponse({"detail": "不允许跨站请求"}, status_code=403)
-                if request.method in ("POST", "PUT", "PATCH"):
+                    response = JSONResponse({"detail": "不允许跨站请求"}, status_code=403)
+                elif request.method in ("POST", "PUT", "PATCH"):
                     size = 0
                     chunks = []
                     try:
@@ -365,19 +724,80 @@ def create_app(
                             size += len(chunk)
                             if size > 12 * 1024 * 1024:
                                 if (
-                                    request.url.path == "/api/cue/shortcut"
+                                    req_path == "/api/cue/shortcut"
                                     and (request.query_params.get("format") or "").strip().lower() == "text"
                                 ):
-                                    return Response(
+                                    response = Response(
                                         "发送内容过大，请在快捷指令中先提取屏幕文字后再试",
                                         media_type="text/plain; charset=utf-8",
                                     )
-                                return JSONResponse({"detail": "请求过大"}, status_code=413)
+                                else:
+                                    response = JSONResponse({"detail": "请求过大"}, status_code=413)
+                                break
                             chunks.append(chunk)
                     except ClientDisconnect:
                         return Response(status_code=499)
-                    request._body = b"".join(chunks)
-            response = await call_next(request)
+                    if response is None:
+                        request._body = b"".join(chunks)
+
+            if (
+                response is None
+                and not is_demo
+                and req_path not in ("/healthz", "/api/auth/login", "/api/auth/logout", "/static/auth.js", "/static/icon.svg")
+                and is_external_request(request)
+                and not _has_valid_admin_token(request)
+            ):
+                if not store.has_remote_password():
+                    if req_path.startswith("/api/"):
+                        response = JSONResponse(
+                            {
+                                "detail": "外网访问未开启，请先在局域网设置页设置个人访问密码",
+                                "auth_required": True,
+                                "password_configured": False,
+                            },
+                            status_code=403,
+                        )
+                    else:
+                        response = HTMLResponse(_render_external_blocked_html(), status_code=403)
+                elif not _has_valid_remote_cookie(request):
+                    authed_via_shortcut_key = False
+                    if req_path == "/api/cue/shortcut":
+                        cand_pw = _extract_shortcut_password(request)
+                        if cand_pw:
+                            ip_key = _auth_client_key(request)
+                            if _auth_is_locked(ip_key):
+                                response = JSONResponse(
+                                    {"detail": "密码错误次数过多，请 1 分钟后再试"},
+                                    status_code=429,
+                                )
+                            elif store.check_remote_password(cand_pw):
+                                _auth_clear_failures(ip_key)
+                                authed_via_shortcut_key = True
+                            else:
+                                _auth_record_failure(ip_key)
+                                response = JSONResponse(
+                                    {
+                                        "detail": "访问密码不正确",
+                                        "auth_required": True,
+                                        "password_configured": True,
+                                    },
+                                    status_code=401,
+                                )
+                    if response is None and not authed_via_shortcut_key:
+                        if req_path.startswith("/api/"):
+                            response = JSONResponse(
+                                {
+                                    "detail": "请先输入外网访问密码",
+                                    "auth_required": True,
+                                    "password_configured": True,
+                                },
+                                status_code=401,
+                            )
+                        else:
+                            response = HTMLResponse(_render_external_login_html(), status_code=401)
+
+            if response is None:
+                response = await call_next(request)
         finally:
             VIEWER_IP_CTX.reset(ctx_tok)
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -411,6 +831,35 @@ def create_app(
     @app.get("/healthz")
     def health():
         return {"ok": True, "status": "ok", "app": "Cue", "version": __version__, "demo_mode": is_demo}
+
+    @app.post("/api/auth/login")
+    def auth_login(body: AuthLoginBody, request: Request):
+        _guard_demo()
+        if not store.has_remote_password():
+            return JSONResponse(
+                {
+                    "detail": "外网访问未开启，请先在局域网设置页设置个人访问密码",
+                    "auth_required": True,
+                    "password_configured": False,
+                },
+                status_code=403,
+            )
+        ip_key = _auth_client_key(request)
+        if _auth_is_locked(ip_key):
+            return JSONResponse({"detail": "密码错误次数过多，请 1 分钟后再试"}, status_code=429)
+        if not store.check_remote_password(body.password):
+            _auth_record_failure(ip_key)
+            return JSONResponse({"detail": "访问密码不正确"}, status_code=401)
+        _auth_clear_failures(ip_key)
+        resp = JSONResponse({"ok": True})
+        _set_remote_session_cookie(resp, request)
+        return resp
+
+    @app.post("/api/auth/logout")
+    def auth_logout():
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(key=REMOTE_COOKIE_NAME, path="/")
+        return resp
 
     @app.get("/api/overview")
     def overview():
@@ -781,6 +1230,34 @@ def create_app(
     def _compute_lan_url(request: Request | None) -> str:
         if is_demo:
             return ""
+        in_container = is_container_env()
+        if request is not None:
+            client_ip = (request.client.host if request.client else "") or ""
+            trusted_proxy = is_trusted_proxy_ip(client_ip)
+            base_scheme = request.url.scheme if request.url.scheme in ("http", "https") else "http"
+            xfp = (
+                (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+                if trusted_proxy
+                else ""
+            )
+            eff_scheme = xfp if xfp in ("http", "https") else base_scheme
+            candidates: list[tuple[str, str]] = []
+            if trusted_proxy:
+                xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+                if xfh:
+                    candidates.append((xfh, eff_scheme))
+            req_host = (request.headers.get("host") or "").strip()
+            if req_host:
+                candidates.append((req_host, eff_scheme))
+            for cand_raw, cand_scheme in candidates:
+                h_name, h_port = parse_host_header(cand_raw)
+                if h_name and is_usable_lan_host(h_name, in_container=in_container):
+                    host_fmt = f"[{h_name}]" if ":" in h_name else h_name
+                    default_port = 443 if cand_scheme == "https" else 80
+                    if h_port is not None and h_port != default_port:
+                        return f"{cand_scheme}://{host_fmt}:{h_port}"
+                    return f"{cand_scheme}://{host_fmt}"
+
         now = time.time()
         if now - float(lan_ip_cache["ts"]) > 30.0:
             lan_ip_cache["ip"] = detect_lan_ip()
@@ -803,6 +1280,7 @@ def create_app(
     @app.get("/api/cue/state")
     def cue_state(request: Request = None):
         has_shortcut = shortcut_file.is_file()
+        _is_external = is_external_request(request) if request is not None else False
         if is_demo:
             has_source = bool(engine.default_gateway)
             return {
@@ -810,6 +1288,8 @@ def create_app(
                 "demo_mode": True,
                 "shortcut_available": has_shortcut,
                 "lan_url": "",
+                "remote_password_enabled": False,
+                "is_external_request": False,
                 "mode": "magnet",
                 "setup_done": True,
                 "has_115": False,
@@ -841,6 +1321,8 @@ def create_app(
             "demo_mode": False,
             "shortcut_available": has_shortcut,
             "lan_url": _compute_lan_url(request),
+            "remote_password_enabled": store.has_remote_password(),
+            "is_external_request": _is_external,
             "mode": mode or ("115" if drive else "magnet"),
             "setup_done": setup_done,
             "has_115": bool(drive),
@@ -853,6 +1335,49 @@ def create_app(
             "tasks": store.tasks(),
             "worker": {"enabled": worker, "last_tick": engine.last_tick, "message": engine.worker_error},
         }
+
+    @app.post("/api/cue/remote-access")
+    def cue_remote_access(body: RemoteAccessBody, request: Request):
+        _guard_demo()
+        _is_external = is_external_request(request)
+        has_pw = store.has_remote_password()
+        if _is_external and not _has_valid_admin_token(request):
+            if not has_pw:
+                return JSONResponse(
+                    {"detail": "首次开启外网访问密码仅限在家庭局域网或本机操作"},
+                    status_code=403,
+                )
+            if not _has_valid_remote_cookie(request):
+                return JSONResponse(
+                    {"detail": "请先输入外网访问密码", "auth_required": True, "password_configured": True},
+                    status_code=401,
+                )
+        with engine.lock:
+            if body.enabled:
+                pw = (body.password or "").strip()
+                if not (4 <= len(pw) <= 128):
+                    raise ValueError("个人访问密码长度须在 4 至 128 位之间")
+                store.set_remote_password(pw)
+                resp = JSONResponse(
+                    {
+                        "ok": True,
+                        "remote_password_enabled": True,
+                        "is_external_request": _is_external,
+                    }
+                )
+                if _is_external and not _has_valid_admin_token(request):
+                    _set_remote_session_cookie(resp, request)
+                return resp
+            store.clear_remote_password()
+            resp = JSONResponse(
+                {
+                    "ok": True,
+                    "remote_password_enabled": False,
+                    "is_external_request": _is_external,
+                }
+            )
+            resp.delete_cookie(key=REMOTE_COOKIE_NAME, path="/")
+            return resp
 
     @app.post("/api/cue/mode")
     def cue_set_mode(body: CueModeBody, request: Request):

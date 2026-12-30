@@ -1,0 +1,28 @@
+#!/bin/bash
+set -Eeuo pipefail
+if [ -z "${TRIM_APPDEST:-}" ] && [ -d "/var/apps/cue/target" ]; then
+    export TRIM_APPDEST="$(readlink -f /var/apps/cue/target)"
+    export TRIM_PKGVAR="${TRIM_PKGVAR:-$(readlink -f /var/apps/cue/var)}"
+    export TRIM_PKGETC="${TRIM_PKGETC:-$(readlink -f /var/apps/cue/etc)}"
+fi
+if [ -z "${TRIM_APPDEST:-}" ] || [ ! -r "$TRIM_APPDEST/bin/common.sh" ]; then
+    if [ "${1:-}" = "status" ]; then
+        exit 3
+    fi
+    message="Cue 运行准备文件缺失，请重新安装完整应用包。"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$message" > "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
+    fi
+    printf '%s\n' "$message" >&2
+    exit 1
+fi
+. "$TRIM_APPDEST/bin/common.sh"
+require_paths
+case "${1:-}" in
+    start|stop|status) ;;
+    *) package_fail "不支持的应用生命周期操作。" ;;
+esac
+python="$(runtime_python)" || exit 1
+guard="$TRIM_APPDEST/bin/process_guard.py"
+[ -f "$guard" ] || package_fail "应用进程控制文件缺失，请重新安装完整应用包。"
+exec "$python" "$guard" "$1"

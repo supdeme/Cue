@@ -9,7 +9,7 @@ function _CueMsg([string]$b) {
     return [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b))
 }
 
-function Test-CueHealth([string]$u) {
+function Get-CueHealthBody([string]$u) {
     $resp = $null
     $sr = $null
     try {
@@ -18,15 +18,26 @@ function Test-CueHealth([string]$u) {
         $req.Timeout = 2000
         $resp = $req.GetResponse()
         $code = [int]$resp.StatusCode
+        if ($code -ne 200) { return "" }
         $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
-        $body = $sr.ReadToEnd()
-        return (($code -eq 200) -and ($body -match '"app"') -and ($body -match '"Cue"'))
+        return $sr.ReadToEnd()
     } catch {
-        return $false
+        return ""
     } finally {
         if ($sr) { try { $sr.Close() } catch {} }
         if ($resp) { try { $resp.Close() } catch {} }
     }
+}
+
+function Test-CueHealth([string]$u) {
+    $body = Get-CueHealthBody $u
+    return (($body -match '"app"') -and ($body -match '"Cue"'))
+}
+
+function Test-CueVersionCurrent([string]$u, [string]$ver) {
+    $body = Get-CueHealthBody $u
+    $pat = '"version"\s*:\s*"' + [regex]::Escape($ver) + '"'
+    return ($body -match $pat)
 }
 
 function Test-PortInUse([int]$p) {
@@ -125,7 +136,12 @@ if ((-not [int]::TryParse($RawPort, [ref]$PortNum)) -or ($PortNum -lt 1) -or ($P
 }
 $Port = "$PortNum"
 $MirrorBase = if ($env:CUE_MIRROR_BASE) { $env:CUE_MIRROR_BASE.TrimEnd("/") } else { "https://cue.mukicheung.com" }
+$TargetVersion = "2.0.3"
 $Url = "http://127.0.0.1:$Port"
+
+if ((-not $ForceUpdate) -and (Test-CueHealth $Url) -and (-not (Test-CueVersionCurrent $Url $TargetVersion))) {
+    $ForceUpdate = $true
+}
 
 if (-not $ForceUpdate) {
     if (Test-CueHealth $Url) {
@@ -199,9 +215,13 @@ function Fetch-CueSource([string]$DestDir) {
     }
 }
 
+$VerPat = 'version = "' + [regex]::Escape($TargetVersion) + '"'
 $LocalToml = Join-Path (Get-Location).Path "pyproject.toml"
 if ((Test-Path -LiteralPath $LocalToml) -and (Select-String -LiteralPath $LocalToml -Pattern 'name = "cinebridge"' -Quiet)) {
     $InstallDir = (Get-Location).Path
+    if ((-not $ForceUpdate) -and (-not (Select-String -LiteralPath $LocalToml -Pattern $VerPat -Quiet))) {
+        $ForceUpdate = $true
+    }
     if ($ForceUpdate) {
         Write-Host (_CueMsg "5q2j5Zyo5pu05pawIEN1ZSDliLDmnIDmlrDniYjmnKwuLi4=") -ForegroundColor Cyan
         Fetch-CueSource $InstallDir
@@ -209,6 +229,9 @@ if ((Test-Path -LiteralPath $LocalToml) -and (Select-String -LiteralPath $LocalT
 } else {
     $InstallDir = if ($env:CUE_INSTALL_DIR) { $env:CUE_INSTALL_DIR } else { Join-Path $HOME "Cue" }
     $DestToml = Join-Path $InstallDir "pyproject.toml"
+    if ((-not $ForceUpdate) -and (Test-Path -LiteralPath $DestToml) -and (-not (Select-String -LiteralPath $DestToml -Pattern $VerPat -Quiet))) {
+        $ForceUpdate = $true
+    }
     if ($ForceUpdate -or (-not (Test-Path -LiteralPath $DestToml))) {
         Write-Host (_CueMsg "5q2j5Zyo5LiL6L29IEN1ZSDmnIDmlrDmraPlvI/niYguLi4=") -ForegroundColor Cyan
         Fetch-CueSource $InstallDir

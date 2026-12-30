@@ -1,0 +1,14 @@
+#!/bin/bash
+set -Eeuo pipefail
+if [ -z "${TRIM_APPDEST:-}" ] || [ ! -r "$TRIM_APPDEST/bin/common.sh" ]; then
+    exit 0
+fi
+. "$TRIM_APPDEST/bin/common.sh"
+require_paths
+stop_package_service
+if [ "${wizard_uninstall_data:-keep}" = "clear" ]; then
+    helper="$TRIM_APPDEST/bin/uninstall_data.py"
+    [ -f "$helper" ] && [ ! -L "$helper" ] || package_fail "应用包缺少数据清理组件，请选择保留数据后重试。"
+    python="$(runtime_python)" || exit 1
+    "$python" "$helper" || exit 1
+fi

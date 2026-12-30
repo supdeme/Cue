@@ -1,13 +1,17 @@
 """Public protocol adapters. No bundled resource endpoints or user credentials."""
 
 import hashlib
+import ipaddress
 import json
+import os
 import posixpath
 import re
+import socket
 import ssl
 import threading
 import time
 import unicodedata
+import urllib.request
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 
 import httpx
@@ -41,6 +45,111 @@ _POOL_LIMITS = httpx.Limits(max_keepalive_connections=10, max_connections=20, ke
 _POOL_TIMEOUT = httpx.Timeout(22.0, connect=8.0)
 _POOL_LOCK = threading.Lock()
 _SHARED_CLIENT: httpx.Client | None = None
+_PROXY_CLIENTS: dict[tuple[str, str], httpx.Client] = {}
+
+BUILTIN_GATEWAY_MIRRORS = (
+    "https://cue-api.nyork.cn",
+    "https://cue.mukicheung.com",
+)
+_PREFERRED_GATEWAY_BASE = BUILTIN_GATEWAY_MIRRORS[0]
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_COMMON_LOCAL_HTTP_PROXY_PORTS = (7897, 7890, 7891, 10809, 1080, 20171)
+
+
+def _classify_resolved_ip(host: str) -> str:
+    """Detect Clash/Surge Fake-IP (198.18.0.0/15) or DNS sinkhole (127.0.0.0/8, 0.0.0.0)."""
+    if not host:
+        return ""
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return "dns_error"
+    saw_poison = False
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(addr.split("%")[0])
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+                ip_obj = ip_obj.ipv4_mapped
+        except ValueError:
+            continue
+        if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _FAKE_IP_NET:
+            return "fake_ip"
+        if ip_obj.is_loopback or ip_obj.is_unspecified:
+            saw_poison = True
+    return "poisoned" if saw_poison else ""
+
+
+def _normalize_http_proxy_url(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if "://" not in val:
+        val = "http://" + val
+    u = urlsplit(val)
+    if u.scheme in ("http", "https") and u.hostname and u.port:
+        return f"{u.scheme}://{u.netloc}"
+    # Windows v2rayN often exposes SOCKS on 10808 and HTTP on 10809
+    if u.scheme.startswith("socks") and u.hostname in ("127.0.0.1", "localhost") and u.port == 10808:
+        return f"http://{u.hostname}:10809"
+    return ""
+
+
+def _probe_tcp_port(host: str, port: int, timeout: float = 0.12) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _discover_system_http_proxy(allow_port_probe: bool = False) -> str:
+    try:
+        sys_proxies = urllib.request.getproxies() or {}
+    except Exception:
+        sys_proxies = {}
+    candidates = [
+        sys_proxies.get("https", ""),
+        sys_proxies.get("http", ""),
+        sys_proxies.get("all", ""),
+        os.environ.get("HTTPS_PROXY", ""),
+        os.environ.get("https_proxy", ""),
+        os.environ.get("HTTP_PROXY", ""),
+        os.environ.get("http_proxy", ""),
+        os.environ.get("ALL_PROXY", ""),
+        os.environ.get("all_proxy", ""),
+    ]
+    for raw in candidates:
+        norm = _normalize_http_proxy_url(raw)
+        if norm:
+            return norm
+    if allow_port_probe:
+        probe_hosts = ["127.0.0.1"]
+        if os.path.exists("/.dockerenv"):
+            probe_hosts.append("host.docker.internal")
+        for ph in probe_hosts:
+            for port in _COMMON_LOCAL_HTTP_PROXY_PORTS:
+                if _probe_tcp_port(ph, port):
+                    return f"http://{ph}:{port}"
+    return ""
+
+
+def _get_proxy_client(proxy_url: str, ua: str = "CineBridge/0.1 (self-hosted media organizer)") -> httpx.Client:
+    key = (proxy_url, ua)
+    with _POOL_LOCK:
+        existing = _PROXY_CLIENTS.get(key)
+        if existing is None or existing.is_closed:
+            existing = httpx.Client(
+                verify=_TLS_CTX,
+                timeout=_POOL_TIMEOUT,
+                limits=_POOL_LIMITS,
+                follow_redirects=False,
+                trust_env=False,
+                proxy=proxy_url,
+                headers={"User-Agent": ua},
+            )
+            _PROXY_CLIENTS[key] = existing
+        return existing
 
 
 def _compact_tls_context() -> ssl.SSLContext:
@@ -144,33 +253,58 @@ BROWSER_UA = (
 )
 
 
+def _stream_poster_once(h_client, url: str, limit: int) -> bytes:
+    headers = {"Referer": "https://movie.douban.com/", "User-Agent": BROWSER_UA, "Accept": "image/*"}
+    poster_timeout = httpx.Timeout(6.0, connect=3.0)
+    with h_client.stream("GET", url, headers=headers, timeout=poster_timeout) as response:
+        if response.status_code != 200:
+            raise ValueError("海报下载失败")
+        ctype = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        if not ctype.startswith("image/"):
+            raise ValueError("海报类型不正确")
+        result = bytearray()
+        for block in response.iter_bytes():
+            result.extend(block)
+            if len(result) > limit:
+                raise ValueError("海报超过大小限制")
+        if not result:
+            raise ValueError("海报为空")
+        return bytes(result)
+
+
 def fetch_poster(url, http=None, limit=5 * 1024 * 1024):
     """Download a Douban poster. Only validated doubanio hosts are contacted; no redirects."""
     url = safe_poster_url(url)
     if not url:
         raise ValueError("海报地址不受信任")
+    custom = http is not None or client is not _DEFAULT_CLIENT_FN
     own = http is None
-    http = http or pooled_client()
+    if custom:
+        h_inst = http or pooled_client()
+        try:
+            return _stream_poster_once(h_inst, url, limit)
+        finally:
+            if own:
+                h_inst.close()
+
+    host = urlsplit(url).hostname or ""
+    if _classify_resolved_ip(host) == "fake_ip":
+        p_url = _discover_system_http_proxy(allow_port_probe=True)
+        if p_url:
+            try:
+                return _stream_poster_once(_get_proxy_client(p_url, ua=BROWSER_UA), url, limit)
+            except httpx.TransportError:
+                pass
+    h_inst = pooled_client()
     try:
-        headers = {"Referer": "https://movie.douban.com/", "User-Agent": BROWSER_UA, "Accept": "image/*"}
-        poster_timeout = httpx.Timeout(6.0, connect=3.0)
-        with http.stream("GET", url, headers=headers, timeout=poster_timeout) as response:
-            if response.status_code != 200:
-                raise ValueError("海报下载失败")
-            ctype = response.headers.get("content-type", "").split(";")[0].strip().lower()
-            if not ctype.startswith("image/"):
-                raise ValueError("海报类型不正确")
-            result = bytearray()
-            for block in response.iter_bytes():
-                result.extend(block)
-                if len(result) > limit:
-                    raise ValueError("海报超过大小限制")
-            if not result:
-                raise ValueError("海报为空")
-            return bytes(result)
+        return _stream_poster_once(h_inst, url, limit)
+    except httpx.TransportError:
+        p_url = _discover_system_http_proxy(allow_port_probe=True)
+        if p_url:
+            return _stream_poster_once(_get_proxy_client(p_url, ua=BROWSER_UA), url, limit)
+        raise ValueError("海报下载失败") from None
     finally:
-        if own:
-            http.close()
+        h_inst.close()
 
 
 def douban_cover(item):
@@ -382,46 +516,112 @@ class GatewaySource:
 
     def __init__(self, config, http=None):
         self.config = config
+        self._custom_http = http is not None or client is not _DEFAULT_CLIENT_FN
         self.http = http or pooled_client()
 
+    def _candidate_bases(self) -> list[str]:
+        configured = self.config["url"].rstrip("/")
+        if self._custom_http or configured not in BUILTIN_GATEWAY_MIRRORS:
+            return [configured]
+        pref = _PREFERRED_GATEWAY_BASE
+        ordered = [pref] if pref in BUILTIN_GATEWAY_MIRRORS else []
+        for m in BUILTIN_GATEWAY_MIRRORS:
+            if m not in ordered:
+                ordered.append(m)
+        return ordered
+
+    def _post_once(self, http_client, url: str, body: dict, req_headers: dict) -> dict:
+        with http_client.stream("POST", url, json=body, headers=req_headers) as response:
+            messages = {
+                400: "搜索关键词包含不支持的字符，请换个词试试",
+                401: "网关授权已失效，请更新访问令牌",
+                410: "资源已过期，请重新搜索后再试",
+                429: "请求过于频繁，请稍后再试",
+                422: "结果过多，请缩小搜索关键词",
+            }
+            if response.status_code in messages:
+                raise ValueError(messages[response.status_code])
+            response.raise_for_status()
+            if response.is_redirect:
+                raise ValueError("网关地址发生重定向")
+            raw = bytearray()
+            for chunk in response.iter_bytes():
+                raw.extend(chunk)
+                if len(raw) > 8 * 1024 * 1024:
+                    raise ValueError("网关响应超过大小限制")
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError:
+                raise ValueError("云端网关响应格式异常，请稍后重试") from None
+
     def api(self, path, body):
+        global _PREFERRED_GATEWAY_BASE
         tok = (self.config.get("token") or "").strip()
         req_headers = {"Authorization": "Bearer " + tok} if tok else {}
         viewer_ip = VIEWER_IP_CTX.get("")
         if viewer_ip:
             req_headers["X-Cue-Viewer-IP"] = viewer_ip
-        url = self.config["url"].rstrip("/") + path
-        for attempt in range(2):
-            try:
-                with self.http.stream("POST", url, json=body, headers=req_headers) as response:
-                    messages = {
-                        400: "搜索关键词包含不支持的字符，请换个词试试",
-                        401: "网关授权已失效，请更新访问令牌",
-                        410: "资源已过期，请重新搜索后再试",
-                        429: "请求过于频繁，请稍后再试",
-                        422: "结果过多，请缩小搜索关键词",
-                    }
-                    if response.status_code in messages:
-                        raise ValueError(messages[response.status_code])
-                    response.raise_for_status()
-                    if response.is_redirect:
-                        raise ValueError("网关地址发生重定向")
-                    raw = bytearray()
-                    for chunk in response.iter_bytes():
-                        raw.extend(chunk)
-                        if len(raw) > 8 * 1024 * 1024:
-                            raise ValueError("网关响应超过大小限制")
-                    try:
-                        return json.loads(raw)
-                    except json.JSONDecodeError:
-                        raise ValueError("云端网关响应格式异常，请稍后重试") from None
-            except (httpx.ConnectTimeout, httpx.ConnectError, httpx.RemoteProtocolError):
-                if attempt == 0:
-                    time.sleep(0.15)
-                    continue
-                raise ValueError("云端网关暂不可用，请稍后重试") from None
-            except httpx.HTTPError:
-                raise ValueError("云端网关暂不可用，请稍后重试") from None
+
+        bases = self._candidate_bases()
+        if self._custom_http:
+            url = bases[0] + path
+            for attempt in range(2):
+                try:
+                    return self._post_once(self.http, url, body, req_headers)
+                except (httpx.ConnectTimeout, httpx.ConnectError, httpx.RemoteProtocolError):
+                    if attempt == 0:
+                        time.sleep(0.15)
+                        continue
+                    raise ValueError("云端网关暂不可用，请稍后重试") from None
+                except httpx.HTTPError:
+                    raise ValueError("云端网关暂不可用，请稍后重试") from None
+
+        # Runtime adaptive path: handle Fake-IP (198.18.0.0/15), DNS poisoning on *.nyork.cn, and OS System Proxy
+        plans: list[tuple[str, httpx.Client]] = []
+        proxy_url: str | None = None
+
+        for base in bases:
+            host = urlsplit(base).hostname or ""
+            ip_state = _classify_resolved_ip(host)
+            if ip_state == "fake_ip":
+                if proxy_url is None:
+                    proxy_url = _discover_system_http_proxy(allow_port_probe=True)
+                if proxy_url:
+                    plans.append((base, _get_proxy_client(proxy_url)))
+                plans.append((base, self.http))
+            elif ip_state == "poisoned" and len(bases) > 1:
+                continue
+            else:
+                plans.append((base, self.http))
+
+        # Append OS proxy fallback for all bases in case direct route is blocked or reset
+        if proxy_url is None:
+            proxy_url = _discover_system_http_proxy(allow_port_probe=False)
+        if proxy_url:
+            p_client = _get_proxy_client(proxy_url)
+            for base in bases:
+                if (base, p_client) not in plans:
+                    plans.append((base, p_client))
+        if not plans:
+            for base in bases:
+                plans.append((base, self.http))
+
+        for idx, (base, h_client) in enumerate(plans):
+            url = base + path
+            for attempt in range(2 if idx == 0 else 1):
+                try:
+                    out = self._post_once(h_client, url, body, req_headers)
+                    if base in BUILTIN_GATEWAY_MIRRORS:
+                        _PREFERRED_GATEWAY_BASE = base
+                    return out
+                except (httpx.ConnectTimeout, httpx.ConnectError, httpx.RemoteProtocolError):
+                    if attempt == 0 and idx == 0 and len(plans) == 1:
+                        time.sleep(0.15)
+                        continue
+                    break
+                except httpx.HTTPError:
+                    break
+        raise ValueError("云端网关暂不可用，请稍后重试") from None
 
     def search(self, query):
         data = self.api("/v1/search", {"query": query})
@@ -477,16 +677,38 @@ def is_valid_douban_uid(uid: str) -> bool:
 
 def _resolve_douban_shortlink(short_url: str, http=None) -> str:
     own = http is None
+    host_in = urlsplit(short_url).hostname or ""
+    proxy_url = ""
+    if own and _classify_resolved_ip(host_in) == "fake_ip":
+        proxy_url = _discover_system_http_proxy(allow_port_probe=True)
     client_inst = http or httpx.Client(
         verify=_TLS_CTX,
         timeout=httpx.Timeout(5.0, connect=3.0),
         follow_redirects=False,
         trust_env=False,
+        proxy=proxy_url or None,
         headers={"User-Agent": BROWSER_UA},
     )
     try:
-        with client_inst.stream("GET", short_url) as resp:
-            loc = (resp.headers.get("location") or "").strip()
+        try:
+            with client_inst.stream("GET", short_url) as resp:
+                loc = (resp.headers.get("location") or "").strip()
+        except httpx.TransportError:
+            if not own or proxy_url:
+                return ""
+            fb_proxy = _discover_system_http_proxy(allow_port_probe=True)
+            if not fb_proxy:
+                return ""
+            with httpx.Client(
+                verify=_TLS_CTX,
+                timeout=httpx.Timeout(5.0, connect=3.0),
+                follow_redirects=False,
+                trust_env=False,
+                proxy=fb_proxy,
+                headers={"User-Agent": BROWSER_UA},
+            ) as fb_client:
+                with fb_client.stream("GET", short_url) as resp:
+                    loc = (resp.headers.get("location") or "").strip()
         if not loc:
             return ""
         u = urlsplit(loc)
@@ -863,13 +1085,17 @@ def choose_candidate(title, year, candidates, allow_single_episode: bool = True)
 
 class DoubanSource:
     def __init__(self, http=None, sleep=time.sleep, allow_truncate=False):
+        self._custom_http = http is not None
         if http is None:
+            host_state = _classify_resolved_ip("movie.douban.com")
+            proxy_url = _discover_system_http_proxy(allow_port_probe=(host_state == "fake_ip")) if host_state == "fake_ip" else ""
             self.http = httpx.Client(
                 verify=_TLS_CTX,
                 timeout=_POOL_TIMEOUT,
                 limits=_POOL_LIMITS,
                 follow_redirects=False,
                 trust_env=False,
+                proxy=proxy_url or None,
                 headers={
                     "User-Agent": BROWSER_UA,
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -883,8 +1109,8 @@ class DoubanSource:
         self.snapshot = {}
         self.nickname = ""
 
-    def _fetch_html(self, url: str, limit: int = 2 * 1024 * 1024) -> str:
-        with self.http.stream("GET", url) as response:
+    def _stream_douban_once(self, h_client, url: str, limit: int) -> str:
+        with h_client.stream("GET", url) as response:
             if response.status_code in (403, 418, 429):
                 raise DoubanRateLimitError("豆瓣暂时限制访问（反爬保护），已自动退避，请稍后再试")
             if response.is_redirect or response.status_code in (301, 302, 303, 307, 308):
@@ -901,6 +1127,30 @@ class DoubanSource:
                 if len(buf) > limit:
                     raise ValueError("豆瓣页面响应超过大小限制")
             return bytes(buf).decode("utf-8", errors="replace")
+
+    def _fetch_html(self, url: str, limit: int = 2 * 1024 * 1024) -> str:
+        try:
+            return self._stream_douban_once(self.http, url, limit)
+        except httpx.TransportError:
+            if self._custom_http:
+                raise
+            proxy_url = _discover_system_http_proxy(allow_port_probe=True)
+            if not proxy_url:
+                raise
+            with httpx.Client(
+                verify=_TLS_CTX,
+                timeout=_POOL_TIMEOUT,
+                limits=_POOL_LIMITS,
+                follow_redirects=False,
+                trust_env=False,
+                proxy=proxy_url,
+                headers={
+                    "User-Agent": BROWSER_UA,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                },
+            ) as p_http:
+                return self._stream_douban_once(p_http, url, limit)
 
     def fetch(self, user_id, statuses, max_pages=100, on_preview=None):
         if not is_valid_douban_uid(user_id):
@@ -943,7 +1193,13 @@ class DoubanSource:
                 count = 0
                 page_tombstones = 0
                 for item in containers:
-                    a = item.select_one('.title a[href*="/subject/"], a[href*="/subject/"]')
+                    a_links = item.select('a[href*="/subject/"]')
+                    a = (
+                        item.select_one('.title a[href*="/subject/"]')
+                        or item.select_one('.info a[href*="/subject/"]')
+                        or next((el for el in a_links if el.get_text(" ", strip=True)), None)
+                        or (a_links[0] if a_links else None)
+                    )
                     if not a:
                         item_txt = item.get_text(" ", strip=True)
                         if re.search(r"条目不存在|已不存在|已删除|不可见|私密", item_txt) or (
@@ -957,14 +1213,33 @@ class DoubanSource:
                     match = re.search(r"/subject/(\d+)/", a.get("href", ""))
                     if not match:
                         raise ValueError("豆瓣条目 ID 无效")
-                    titles = [v.strip() for v in a.get_text(" ", strip=True).split(" / ")]
+                    raw_title = a.get_text(" ", strip=True)
+                    if not raw_title:
+                        raw_title = (a.get("title") or "").strip()
+                    if not raw_title:
+                        for el in a_links:
+                            cand_t = el.get_text(" ", strip=True) or (el.get("title") or "").strip()
+                            if cand_t:
+                                raw_title = cand_t
+                                break
+                    if not raw_title:
+                        img_alt = item.select_one("img[alt]")
+                        if img_alt:
+                            raw_title = (img_alt.get("alt") or "").strip()
+                    titles = [v.strip() for v in raw_title.split(" / ") if v.strip()]
+                    primary_title = titles[0] if titles else raw_title.strip()
+                    if not primary_title:
+                        tombstones += 1
+                        page_tombstones += 1
+                        self.snapshot["visibility_gap"] = True
+                        continue
                     intro = item.select_one(".intro")
                     year = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", intro.get_text() if intro else "")
                     items.setdefault(
                         match[1],
                         {
                             "subject_id": match[1],
-                            "title": titles[0],
+                            "title": primary_title,
                             "year": int(year[1]) if year else None,
                             "douban_status": status,
                             "cover": douban_cover(item),

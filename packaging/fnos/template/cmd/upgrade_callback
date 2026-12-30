@@ -1,0 +1,13 @@
+#!/bin/bash
+set -Eeuo pipefail
+if [ -z "${TRIM_APPDEST:-}" ] || [ ! -r "$TRIM_APPDEST/bin/common.sh" ]; then
+    message="Cue 升级后的运行准备文件缺失，请重新下载完整安装包。"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$message" > "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
+    fi
+    printf '%s\n' "$message" >&2
+    exit 1
+fi
+. "$TRIM_APPDEST/bin/common.sh"
+prepare_python_environment
+prepare_application_storage
