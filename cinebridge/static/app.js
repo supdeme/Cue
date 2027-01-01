@@ -1317,7 +1317,9 @@
       .join("|");
     const srcs = (data.sources || []).map((s) => `${s.id}:${s.enabled}`).join(",");
     const remoteFlag = `${Boolean(data.remote_password_enabled)}:${Boolean(data.is_external_request)}:${data.lan_url || ""}`;
-    return `${data.mode}|${data.has_source}|${data.setup_done}|${remoteFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
+    const wh = data.webhook || {};
+    const whFlag = `${wh.webhook_url || ""}:${Boolean(wh.has_webhook_secret)}:${Boolean(wh.webhook_include_meta)}`;
+    return `${data.mode}|${data.has_source}|${data.setup_done}|${remoteFlag}|${whFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
   }
 
   /* ---------- 数据源构建（4K 精选 & 我的片单） ---------- */
@@ -2737,6 +2739,7 @@
             </div>
             <div class="row-actions">
               <button type="button" class="text-link muted" data-action="focus-on-stage" data-key="wl-${esc(w.id)}" data-wl-id="${esc(w.id)}" data-clean="${esc(clean.toLowerCase())}">舞台定位</button>
+              <button type="button" class="text-link muted" data-action="watchlist-dismiss" data-wid="${esc(w.id)}" data-title="${esc(w.title)}">移除</button>
               ${watchBtn}
               ${extraBtn}
             </div>
@@ -3271,6 +3274,9 @@
       doubanInput: $("#settings-douban-input", dialogContent)?.value,
       doubanEnabled: $("#settings-douban-enabled", dialogContent)?.checked,
       remotePassword: $("#remote-access-password", dialogContent)?.value,
+      webhookUrl: $("#webhook-url", dialogContent)?.value,
+      webhookSecret: $("#webhook-secret", dialogContent)?.value,
+      webhookIncludeMeta: $("#webhook-include-meta", dialogContent)?.checked,
       srcKind: $("#src-kind", dialogContent)?.value,
       srcName: $("#src-name", dialogContent)?.value,
       srcUrl: $("#src-url", dialogContent)?.value,
@@ -3292,6 +3298,8 @@
     const pairs = [
       ["#settings-douban-input", snap.doubanInput],
       ["#remote-access-password", snap.remotePassword],
+      ["#webhook-url", snap.webhookUrl],
+      ["#webhook-secret", snap.webhookSecret],
       ["#src-kind", snap.srcKind],
       ["#src-name", snap.srcName],
       ["#src-url", snap.srcUrl],
@@ -3311,6 +3319,10 @@
     if (typeof snap.doubanEnabled === "boolean") {
       const chk = $("#settings-douban-enabled", dialogContent);
       if (chk) chk.checked = snap.doubanEnabled;
+    }
+    if (typeof snap.webhookIncludeMeta === "boolean") {
+      const whChk = $("#webhook-include-meta", dialogContent);
+      if (whChk) whChk.checked = snap.webhookIncludeMeta;
     }
   }
 
@@ -3666,6 +3678,57 @@ volumes:
         <details class="advanced-drawer" ${openAdvanced ? "open" : ""}>
           <summary>高级设置与 AI 排障</summary>
           <div class="advanced-body">
+            ${(() => {
+              const wh = d.webhook || {};
+              const whUrl = wh.webhook_url || "";
+              const whHasSecret = Boolean(wh.has_webhook_secret);
+              const whMeta = Boolean(wh.webhook_include_meta);
+              return `
+            <div class="sub-block">
+              <div class="sub-block-head">
+                <h4>完成通知 Webhook（可选）</h4>
+                ${whUrl ? `<span class="badge blue">已启用</span>` : ""}
+              </div>
+              <p class="help" style="margin:0 0 10px;">任务完成后向外部整理工具发送一次 HTTP POST 通知，留空关闭。</p>
+              <form id="webhook-settings-form" class="stack">
+                <input
+                  id="webhook-url"
+                  class="input"
+                  type="url"
+                  value="${esc(whUrl)}"
+                  placeholder="https://... 或局域网 http://192.168.x.x:3001/..."
+                  aria-label="Webhook 接收地址"
+                />
+                <input
+                  id="webhook-secret"
+                  class="input"
+                  type="password"
+                  autocomplete="new-password"
+                  placeholder="${
+                    whHasSecret
+                      ? "已保存签名密钥（留空保持原值，输入新值可覆盖）"
+                      : "签名密钥（可选，留空不启用 HMAC-SHA256 签名）"
+                  }"
+                  aria-label="Webhook 签名密钥"
+                />
+                <label class="toggle-row" style="margin-top:2px;">
+                  <input id="webhook-include-meta" type="checkbox" ${whMeta ? "checked" : ""} />
+                  <span>附带影片名称与年份（默认仅发送随机事件 ID 与完成状态）</span>
+                </label>
+                <div class="btn-row">
+                  <button type="submit" id="webhook-save-btn" class="primary btn-sm">保存设置</button>
+                  <button type="button" id="webhook-test-btn" class="ghost btn-sm" data-action="test-webhook">发送测试</button>
+                  ${
+                    whHasSecret
+                      ? `<button type="button" class="text-link danger" data-action="clear-webhook-secret">清空密钥</button>`
+                      : ""
+                  }
+                  <span id="webhook-test-status" class="help" aria-live="polite"></span>
+                </div>
+              </form>
+            </div>`;
+            })()}
+
             <div class="sub-block">
               <h4>片源接口</h4>
               <ul class="row-list">${sourceListHtml}</ul>
@@ -4139,6 +4202,16 @@ volumes:
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }
+      } else if (action === "watchlist-dismiss") {
+        btn.disabled = true;
+        try {
+          await api(`/api/watchlist/${encodeURIComponent(btn.dataset.wid)}`, { method: "DELETE" });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          showToast("已从我的片单移除");
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
       } else if (action === "watch-all-baseline") {
         btn.disabled = true;
         const old = btn.textContent;
@@ -4377,6 +4450,81 @@ volumes:
         copySyncNow(txt, label, btn);
       } else if (action === "copy-diag") {
         copyDiagnosticsSync(btn);
+      } else if (action === "test-webhook") {
+        if (btn.disabled) return;
+        const urlVal = ($("#webhook-url")?.value || "").trim();
+        const secretVal = ($("#webhook-secret")?.value || "").trim();
+        const statusEl = $("#webhook-test-status");
+        if (!urlVal) {
+          if (statusEl) {
+            statusEl.className = "help error";
+            statusEl.textContent = "请先填写接收地址";
+          }
+          $("#webhook-url")?.focus();
+          return;
+        }
+        btn.disabled = true;
+        const origLabel = btn.textContent;
+        btn.textContent = "发送中…";
+        if (statusEl) {
+          statusEl.className = "help";
+          statusEl.textContent = "正在连接接收端…";
+        }
+        try {
+          const res = await api("/api/webhook/test", {
+            method: "POST",
+            body: {
+              webhook_url: urlVal,
+              webhook_secret: secretVal,
+              use_saved_secret: true,
+            },
+          });
+          const msg = res?.message || `测试通知已送达（HTTP ${res?.status_code || 200}）`;
+          if (statusEl && statusEl.isConnected) {
+            statusEl.className = "help ok";
+            statusEl.textContent = msg;
+          }
+          showToast(msg);
+        } catch (err) {
+          const errMsg = sanitizeUserErrorMessage(err, "测试发送失败，请检查接收地址");
+          if (statusEl && statusEl.isConnected) {
+            statusEl.className = "help error";
+            statusEl.textContent = errMsg;
+          }
+          showToast(errMsg);
+        } finally {
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = origLabel;
+          }
+        }
+      } else if (action === "clear-webhook-secret") {
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const urlVal = ($("#webhook-url")?.value || "").trim();
+          const incMeta = Boolean($("#webhook-include-meta")?.checked);
+          await api("/api/cue/webhook", {
+            method: "POST",
+            body: {
+              webhook_url: urlVal,
+              webhook_secret: "",
+              webhook_include_meta: incMeta,
+              clear_secret: true,
+            },
+          });
+          const secInp = $("#webhook-secret");
+          if (secInp) secInp.value = "";
+          await loadState({ silent: true });
+          refreshDiagnosticsSnapshot();
+          refreshLiveSurfaces();
+          if (dialogEl.open && !state.dialogClosing) {
+            renderSettingsDialog({ openAdvanced: true, preserveDrafts: true });
+          }
+          showToast("已清空 Webhook 签名密钥");
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
       } else if (action === "filter-res") {
         state.filterRes = btn.dataset.res;
         if (state.drawerMode === "search") {
@@ -4786,6 +4934,44 @@ volumes:
         showToast(hadPassword ? "个人访问密码已更新，旧登录设备已失效" : "外网访问密码已保存");
       } catch (err) {
         showToast(sanitizeUserErrorMessage(err, "保存访问密码失败"));
+      } finally {
+        if (submitBtn?.isConnected) submitBtn.disabled = false;
+      }
+    } else if (form.id === "webhook-settings-form") {
+      e.preventDefault();
+      const submitBtn = $("#webhook-save-btn");
+      if (submitBtn?.disabled) return;
+      const urlVal = ($("#webhook-url")?.value || "").trim();
+      const secretVal = ($("#webhook-secret")?.value || "").trim();
+      const incMeta = Boolean($("#webhook-include-meta")?.checked);
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        await api("/api/cue/webhook", {
+          method: "POST",
+          body: {
+            webhook_url: urlVal,
+            webhook_secret: secretVal,
+            webhook_include_meta: incMeta,
+            clear_secret: false,
+          },
+        });
+        const secInp = $("#webhook-secret");
+        if (secInp) secInp.value = "";
+        await loadState({ silent: true });
+        refreshDiagnosticsSnapshot();
+        refreshLiveSurfaces();
+        if (dialogEl.open && !state.dialogClosing) {
+          renderSettingsDialog({ openAdvanced: true, preserveDrafts: true });
+        }
+        showToast(urlVal ? "Webhook 通知设置已保存" : "已关闭 Webhook 完成通知");
+      } catch (err) {
+        const errMsg = sanitizeUserErrorMessage(err, "Webhook 设置保存失败");
+        const statusEl = $("#webhook-test-status");
+        if (statusEl && statusEl.isConnected) {
+          statusEl.className = "help error";
+          statusEl.textContent = errMsg;
+        }
+        showToast(errMsg);
       } finally {
         if (submitBtn?.isConnected) submitBtn.disabled = false;
       }

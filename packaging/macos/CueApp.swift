@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -380,20 +381,105 @@ final class CueAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return bindRC == 0
     }
 
-    private func locateBundledPython() -> (pythonPath: String, bootstrapPath: String)? {
+    private func ensureIntelPythonRuntime(resURL: URL, logPath: String) -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let cueShare = (home as NSString).appendingPathComponent(".local/share/cue")
+        let intelVenv = (cueShare as NSString).appendingPathComponent("intel-runtime")
+        let intelPy = (intelVenv as NSString).appendingPathComponent("bin/python3")
+        let legacyFlag = (intelVenv as NSString).appendingPathComponent(".deps-v211-ok")
+        let readyFlag = (intelVenv as NSString).appendingPathComponent(".deps-v212-ok")
+        let reqLock = resURL.appendingPathComponent("requirements.lock").path
+        guard let lockData = FileManager.default.contents(atPath: reqLock) else { return nil }
+        let lockHash = SHA256.hash(data: lockData).map { String(format: "%02x", $0) }.joined()
+
+        if !FileManager.default.fileExists(atPath: legacyFlag),
+           FileManager.default.isExecutableFile(atPath: intelPy),
+           FileManager.default.fileExists(atPath: (intelVenv as NSString).appendingPathComponent("pyvenv.cfg")),
+           let savedHash = try? String(contentsOfFile: readyFlag, encoding: .utf8)
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           savedHash == lockHash {
+            return intelPy
+        }
+        updateStatusTitle("Cue · 首次初始化 Intel 运行环境（约 20 秒）…")
+        let script = """
+        set -euo pipefail
+        export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin:$HOME/.local/share/cue/bin"
+        UV_DIR="$HOME/.local/share/cue/bin"
+        mkdir -p "$UV_DIR"
+        UV_BIN="$(command -v uv || true)"
+        if [ -z "$UV_BIN" ] && [ -x "$UV_DIR/uv" ]; then UV_BIN="$UV_DIR/uv"; fi
+        if [ -z "$UV_BIN" ]; then
+          curl -LsSf --connect-timeout 8 --max-time 45 https://cue.mukicheung.com/uv-install.sh | env UV_UNMANAGED_INSTALL="$UV_DIR" sh || \
+          curl -LsSf --connect-timeout 10 --max-time 60 https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="$UV_DIR" sh
+          UV_BIN="$UV_DIR/uv"
+        fi
+        rm -f "\(legacyFlag)" "\(readyFlag)"
+        if [ -e "\(intelVenv)" ]; then
+          if [ ! -x "\(intelPy)" ] || [ ! -f "\(intelVenv)/pyvenv.cfg" ] || ! "\(intelPy)" -c "import sys" >/dev/null 2>&1; then
+            rm -rf "\(intelVenv)"
+          fi
+        fi
+        if [ ! -x "\(intelPy)" ]; then
+          rm -rf "\(intelVenv)"
+          if ! env UV_PYTHON_INSTALL_MIRROR="https://mirror.nju.edu.cn/github-release/indygreg/python-build-standalone" "$UV_BIN" venv --clear --python 3.12 "\(intelVenv)"; then
+            rm -rf "\(intelVenv)"
+            "$UV_BIN" venv --clear --python 3.12 "\(intelVenv)"
+          fi
+        fi
+        for M in "https://pypi.tuna.tsinghua.edu.cn/simple" "https://mirrors.aliyun.com/pypi/simple/" "https://pypi.org/simple"; do
+          if "$UV_BIN" pip install --python "\(intelPy)" --only-binary=:all: --index-url "$M" -r "\(reqLock)"; then
+            printf '%s\n' "\(lockHash)" > "\(readyFlag)"
+            exit 0
+          fi
+        done
+        exit 1
+        """
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = ["-c", script]
+        if let fh = FileHandle(forWritingAtPath: logPath) {
+            fh.seekToEndOfFile()
+            p.standardOutput = fh
+            p.standardError = fh
+        }
+        do {
+            try p.run()
+            p.waitUntilExit()
+            if p.terminationStatus == 0 && FileManager.default.isExecutableFile(atPath: intelPy) {
+                return intelPy
+            }
+        } catch {}
+        return nil
+    }
+
+    private func locateBundledPython(logPath: String) -> (pythonPath: String, bootstrapPath: String, extraPythonPath: String?)? {
         guard let resURL = Bundle.main.resourceURL else { return nil }
         let bootstrap = resURL.appendingPathComponent("bootstrap_serve.py").path
         guard FileManager.default.fileExists(atPath: bootstrap) else { return nil }
 
+        let bundledAppDir = resURL.appendingPathComponent("app").path
+        var isAppDir: ObjCBool = false
+        let resolvedAppDir: String? = (FileManager.default.fileExists(atPath: bundledAppDir, isDirectory: &isAppDir) && isAppDir.boolValue)
+            ? bundledAppDir
+            : nil
+
+        #if arch(x86_64)
+        guard let appDir = resolvedAppDir else { return nil }
+        if let intelPy = ensureIntelPythonRuntime(resURL: resURL, logPath: logPath) {
+            return (intelPy, bootstrap, appDir)
+        }
+        return nil
+        #else
         let candidates = [
             resURL.appendingPathComponent("runtime/bin/python3").path,
             resURL.appendingPathComponent("runtime/bin/python3.12").path,
             resURL.appendingPathComponent("runtime/bin/python3.11").path,
         ]
         for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
-            return (c, bootstrap)
+            return (c, bootstrap, resolvedAppDir)
         }
         return nil
+        #endif
     }
 
     private func startOrAttachBackend() {
@@ -446,14 +532,15 @@ final class CueAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.activePort = freePort
             }
 
-            // 3. Locate bundled self-contained runtime
-            guard let runtime = self.locateBundledPython() else {
-                self.updateStatusTitle("Cue · 运行组件缺失")
-                self.presentRuntimeErrorAlert(message: "Cue 应用包内缺少内置运行时组件，请重新打开完整安装包并拖入“应用程序”文件夹。")
+            let paths = self.ensureDataAndLogsDirectory()
+
+            // 3. Locate bundled self-contained runtime (or Intel Mac auto-bootstrapped runtime)
+            guard let runtime = self.locateBundledPython(logPath: paths.logPath) else {
+                self.updateStatusTitle("Cue · 运行组件准备失败")
+                self.presentRuntimeErrorAlert(message: "无法准备 Cue 运行时环境，请检查网络连接或打开完整安装包拖入“应用程序”文件夹后重试。")
                 return
             }
 
-            let paths = self.ensureDataAndLogsDirectory()
             let logFH = FileHandle(forWritingAtPath: paths.logPath)
             logFH?.seekToEndOfFile()
             self.logFileHandle = logFH
@@ -484,7 +571,12 @@ final class CueAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             env["PYTHONUTF8"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
             env["CINEBRIDGE_DATA"] = paths.dataDir
-            env.removeValue(forKey: "PYTHONPATH")
+            if let extraSite = runtime.extraPythonPath {
+                env["CUE_BUNDLED_SITE"] = extraSite
+                env["PYTHONPATH"] = extraSite
+            } else {
+                env.removeValue(forKey: "PYTHONPATH")
+            }
             env.removeValue(forKey: "PYTHONHOME")
             proc.environment = env
 

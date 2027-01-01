@@ -1305,6 +1305,11 @@ dialog::backdrop {
   cursor: pointer;
 }
 
+.toggle-row input[type="checkbox"] {
+  accent-color: var(--blue);
+  flex: none;
+}
+
 .mode-panel {
   margin-top: 14px;
   padding: 16px;
@@ -1563,6 +1568,18 @@ dialog::backdrop {
   font-weight: 600;
   color: var(--ink-strong);
   margin-bottom: 10px;
+}
+
+.sub-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.sub-block-head h4 {
+  margin-bottom: 0;
 }
 
 .setup-shell {

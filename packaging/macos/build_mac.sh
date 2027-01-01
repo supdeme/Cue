@@ -183,9 +183,9 @@ fi
 # 4. Assemble Cue.app bundle
 APP_BUNDLE="$BUILD_DIR/Cue.app"
 rm -rf "$APP_BUNDLE"
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/runtime"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/runtime" "$APP_BUNDLE/Contents/Resources/app"
 
-echo "==> Compiling native Swift AppKit menu bar binary..."
+echo "==> Compiling native Swift AppKit menu bar universal binary (arm64 + x86_64)..."
 ARM_BIN="$BUILD_DIR/Cue-arm64"
 X64_BIN="$BUILD_DIR/Cue-x86_64"
 swiftc -Osize -whole-module-optimization \
@@ -195,38 +195,47 @@ swiftc -Osize -whole-module-optimization \
     -o "$ARM_BIN"
 strip -x "$ARM_BIN"
 
-if swiftc -Osize -whole-module-optimization \
+swiftc -Osize -whole-module-optimization \
     -target x86_64-apple-macos12.0 \
     -framework AppKit -framework Foundation \
     "$SCRIPT_DIR/CueApp.swift" \
-    -o "$X64_BIN" 2>/dev/null; then
-    strip -x "$X64_BIN"
-    TOTAL_UNIVERSAL=$(( $(stat -f%z "$ARM_BIN") + $(stat -f%z "$X64_BIN") ))
-    if (( TOTAL_UNIVERSAL < 200000 )); then
-        lipo -create "$ARM_BIN" "$X64_BIN" -output "$APP_BUNDLE/Contents/MacOS/Cue"
-    else
-        cp -f "$ARM_BIN" "$APP_BUNDLE/Contents/MacOS/Cue"
-    fi
-else
-    cp -f "$ARM_BIN" "$APP_BUNDLE/Contents/MacOS/Cue"
-fi
+    -o "$X64_BIN"
+strip -x "$X64_BIN"
+
+lipo -create "$ARM_BIN" "$X64_BIN" -output "$APP_BUNDLE/Contents/MacOS/Cue"
 rm -f "$ARM_BIN" "$X64_BIN"
 chmod 0755 "$APP_BUNDLE/Contents/MacOS/Cue"
-echo "    Cue binary size: $(stat -f%z "$APP_BUNDLE/Contents/MacOS/Cue") bytes"
+
+CUE_ARCHS="$(lipo -archs "$APP_BUNDLE/Contents/MacOS/Cue")"
+if [[ " $CUE_ARCHS " != *" arm64 "* || " $CUE_ARCHS " != *" x86_64 "* ]]; then
+    echo "ERROR: Cue universal binary must include both arm64 and x86_64 (got: ${CUE_ARCHS})" >&2
+    exit 1
+fi
+cp -f "$REPO_ROOT/requirements.lock" "$APP_BUNDLE/Contents/Resources/requirements.lock"
+echo "    Cue binary size: $(stat -f%z "$APP_BUNDLE/Contents/MacOS/Cue") bytes (archs: ${CUE_ARCHS})"
 
 cp -f "$ASSETS_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp -f "$SCRIPT_DIR/bootstrap_serve.py" "$APP_BUNDLE/Contents/Resources/bootstrap_serve.py"
 
-# Copy cached signed runtime into Cue.app
+# Copy cached signed runtime into Cue.app and ensure no cinebridge files exist inside arm64 site-packages
 ditto "$BASE_RUNTIME_CACHE" "$APP_BUNDLE/Contents/Resources/runtime"
 rm -f "$APP_BUNDLE/Contents/Resources/runtime/.ready"
-
-# Install cinebridge directly into site-packages with standard .dist-info metadata (100% offline, zero setuptools bloat, $REPO_ROOT untouched)
 SITE_PKG="$APP_BUNDLE/Contents/Resources/runtime/lib/python${PY_VER}/site-packages"
 rm -rf "$SITE_PKG/cinebridge" "$SITE_PKG"/cinebridge-*.dist-info
-rsync -a --exclude='__pycache__' --exclude='*.pyc' "$REPO_ROOT/cinebridge/" "$SITE_PKG/cinebridge/"
 
-DIST_INFO="$SITE_PKG/cinebridge-${VERSION}.dist-info"
+# Install pure-Python cinebridge package into isolated Resources/app (zero native .so/.dylib extensions)
+APP_PY_DIR="$APP_BUNDLE/Contents/Resources/app"
+rm -rf "$APP_PY_DIR"
+mkdir -p "$APP_PY_DIR"
+rsync -a \
+    --exclude='__pycache__' \
+    --exclude='*.pyc' \
+    --exclude='*.pyo' \
+    --exclude='*.so' \
+    --exclude='*.dylib' \
+    "$REPO_ROOT/cinebridge/" "$APP_PY_DIR/cinebridge/"
+
+DIST_INFO="$APP_PY_DIR/cinebridge-${VERSION}.dist-info"
 mkdir -p "$DIST_INFO"
 cat > "$DIST_INFO/METADATA" << META_EOF
 Metadata-Version: 2.1
@@ -244,6 +253,11 @@ cat > "$DIST_INFO/entry_points.txt" << EP_EOF
 [console_scripts]
 cinebridge = cinebridge.cli:main
 EP_EOF
+
+if [[ -n "$(find "$APP_PY_DIR" -type f \( -name '*.so' -o -name '*.dylib' \) -print -quit)" ]]; then
+    echo "ERROR: Pure-Python Resources/app directory must not contain native .so/.dylib binaries!" >&2
+    exit 1
+fi
 
 cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>

@@ -1,10 +1,12 @@
 """Public protocol adapters. No bundled resource endpoints or user credentials."""
 
+import email.utils
 import hashlib
 import ipaddress
 import json
 import os
 import posixpath
+import random
 import re
 import socket
 import ssl
@@ -12,7 +14,9 @@ import threading
 import time
 import unicodedata
 import urllib.request
+import xml.etree.ElementTree as ET
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
+from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
@@ -54,6 +58,82 @@ BUILTIN_GATEWAY_MIRRORS = (
 _PREFERRED_GATEWAY_BASE = BUILTIN_GATEWAY_MIRRORS[0]
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _COMMON_LOCAL_HTTP_PROXY_PORTS = (7897, 7890, 7891, 10809, 1080, 20171)
+_CN_DOH_ENDPOINTS = (
+    "https://223.5.5.5/resolve",
+    "https://223.6.6.6/resolve",
+)
+_CN_DOH_CACHE_TTL = 600.0
+_CN_DOH_LOCK = threading.Lock()
+_CN_DOH_CACHE: dict[str, tuple[float, list[str]]] = {}
+
+
+def _is_usable_public_ipv4(addr: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address((addr or "").strip())
+    except ValueError:
+        return False
+    return (
+        isinstance(ip_obj, ipaddress.IPv4Address)
+        and ip_obj.is_global
+        and ip_obj not in _FAKE_IP_NET
+        and not ip_obj.is_loopback
+        and not ip_obj.is_private
+        and not ip_obj.is_multicast
+        and not ip_obj.is_reserved
+        and not ip_obj.is_unspecified
+    )
+
+
+def _resolve_cn_doh_ips(host: str) -> list[str]:
+    """Resolve real mainland China CDN IPv4 for douban.com via Alibaba IP DoH (bypasses Fake-IP 198.18.0.0/15)."""
+    clean_host = (host or "").strip().lower().rstrip(".")
+    if not clean_host or not (
+        clean_host == "douban.com"
+        or clean_host.endswith(".douban.com")
+        or clean_host.endswith(".doubanio.com")
+    ):
+        return []
+    now = time.time()
+    with _CN_DOH_LOCK:
+        cached = _CN_DOH_CACHE.get(clean_host)
+        if cached and now - cached[0] < _CN_DOH_CACHE_TTL:
+            return list(cached[1])
+
+    doh_timeout = httpx.Timeout(3.0, connect=2.0)
+    resolved: list[str] = []
+    for ep in _CN_DOH_ENDPOINTS:
+        try:
+            with httpx.Client(
+                verify=_TLS_CTX,
+                timeout=doh_timeout,
+                follow_redirects=False,
+                trust_env=False,
+                headers={"Accept": "application/dns-json"},
+            ) as doh_client:
+                resp = doh_client.get(ep, params={"name": clean_host, "type": "A"})
+                if resp.status_code != 200:
+                    continue
+                payload = resp.json()
+        except Exception:
+            continue
+        answers = payload.get("Answer") if isinstance(payload, dict) else None
+        if not isinstance(answers, list):
+            continue
+        for ans in answers:
+            if not isinstance(ans, dict) or ans.get("type") != 1:
+                continue
+            ip_str = str(ans.get("data") or "").strip()
+            if _is_usable_public_ipv4(ip_str) and ip_str not in resolved:
+                resolved.append(ip_str)
+        if resolved:
+            break
+
+    if resolved:
+        with _CN_DOH_LOCK:
+            if len(_CN_DOH_CACHE) >= 64:
+                _CN_DOH_CACHE.clear()
+            _CN_DOH_CACHE[clean_host] = (now, list(resolved))
+    return resolved
 
 
 def _classify_resolved_ip(host: str) -> str:
@@ -1083,40 +1163,73 @@ def choose_candidate(title, year, candidates, allow_single_episode: bool = True)
     return max(eligible, key=rank_key)
 
 
+_DOUBAN_SEC_VERIFY_HINT = (
+    "豆瓣触发安全验证：1. 若开启了代理/TUN 或软路由，请将 douban.com 设为国内直连（DIRECT）；"
+    "2. 在同一网络用浏览器打开一次 movie.douban.com 完成页面验证后，回 Cue 点同步即可恢复"
+)
+_DOUBAN_RATE_LIMIT_HINT = (
+    "豆瓣暂时限制访问（反爬保护）：若开启了代理请将 douban.com 设为国内直连（DIRECT），"
+    "或在同一网络浏览器打开一次 movie.douban.com 验证后再点同步"
+)
+_DOUBAN_HTML_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+_DOUBAN_RSS_ACCEPT = "application/rss+xml,application/xml,text/xml;q=0.9,*/*;q=0.8"
+_DOUBAN_RSS_STATUS_PREFIXES = (
+    (re.compile(r"^(?:最近)?想看\s*(.+)$"), "wish"),
+    (re.compile(r"^(?:最近)?在看\s*(.+)$"), "do"),
+    (re.compile(r"^(?:最近)?看过\s*(.+)$"), "collect"),
+)
+
+
+def _default_douban_page_sleep(base_seconds: float) -> None:
+    jitter = random.uniform(0.35, 0.80) if base_seconds <= 0.6 else random.uniform(0.0, 0.35)
+    time.sleep(base_seconds + jitter)
+
+
 class DoubanSource:
-    def __init__(self, http=None, sleep=time.sleep, allow_truncate=False):
+    def __init__(self, http=None, sleep=None, allow_truncate=False):
         self._custom_http = http is not None
         if http is None:
-            host_state = _classify_resolved_ip("movie.douban.com")
-            proxy_url = _discover_system_http_proxy(allow_port_probe=(host_state == "fake_ip")) if host_state == "fake_ip" else ""
+            # Never bind Douban to local overseas HTTP proxies upfront; prefer domestic direct + CN DoH SNI
             self.http = httpx.Client(
                 verify=_TLS_CTX,
                 timeout=_POOL_TIMEOUT,
                 limits=_POOL_LIMITS,
                 follow_redirects=False,
                 trust_env=False,
-                proxy=proxy_url or None,
                 headers={
                     "User-Agent": BROWSER_UA,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept": _DOUBAN_HTML_ACCEPT,
                     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
                 },
             )
         else:
             self.http = http
-        self.sleep = sleep
+        self.sleep = _default_douban_page_sleep if sleep is None else sleep
         self.allow_truncate = allow_truncate
         self.snapshot = {}
         self.nickname = ""
+        self.rss_raw_count = 0
 
-    def _stream_douban_once(self, h_client, url: str, limit: int) -> str:
-        with h_client.stream("GET", url) as response:
+    def _stream_douban_once(
+        self,
+        h_client,
+        url: str,
+        limit: int,
+        extra_headers: dict | None = None,
+        extensions: dict | None = None,
+    ) -> str:
+        req_kwargs = {}
+        if extra_headers:
+            req_kwargs["headers"] = extra_headers
+        if extensions:
+            req_kwargs["extensions"] = extensions
+        with h_client.stream("GET", url, **req_kwargs) as response:
             if response.status_code in (403, 418, 429):
-                raise DoubanRateLimitError("豆瓣暂时限制访问（反爬保护），已自动退避，请稍后再试")
+                raise DoubanRateLimitError(_DOUBAN_RATE_LIMIT_HINT)
             if response.is_redirect or response.status_code in (301, 302, 303, 307, 308):
                 loc = (response.headers.get("location") or "").lower()
                 if "sec.douban.com" in loc or "captcha" in loc or "misc/sorry" in loc:
-                    raise DoubanRateLimitError("豆瓣触发安全验证，已暂停同步并自动退避；请稍后再试")
+                    raise DoubanRateLimitError(_DOUBAN_SEC_VERIFY_HINT)
                 if "accounts.douban.com" in loc or "/login" in loc or "passport" in loc:
                     raise ValueError("豆瓣片单需要登录或未公开，请确认豆瓣主页片单对所有人可见")
                 raise ValueError("豆瓣页面发生异常跳转，已停止同步")
@@ -1128,31 +1241,220 @@ class DoubanSource:
                     raise ValueError("豆瓣页面响应超过大小限制")
             return bytes(buf).decode("utf-8", errors="replace")
 
-    def _fetch_html(self, url: str, limit: int = 2 * 1024 * 1024) -> str:
-        try:
-            return self._stream_douban_once(self.http, url, limit)
-        except httpx.TransportError:
-            if self._custom_http:
-                raise
-            proxy_url = _discover_system_http_proxy(allow_port_probe=True)
-            if not proxy_url:
-                raise
-            with httpx.Client(
-                verify=_TLS_CTX,
-                timeout=_POOL_TIMEOUT,
-                limits=_POOL_LIMITS,
-                follow_redirects=False,
-                trust_env=False,
-                proxy=proxy_url,
-                headers={
-                    "User-Agent": BROWSER_UA,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                },
-            ) as p_http:
-                return self._stream_douban_once(p_http, url, limit)
+    def _fetch_via_cn_doh(
+        self,
+        url: str,
+        limit: int,
+        accept: str,
+        referer: str = "",
+    ) -> str | None:
+        u = urlsplit(url)
+        host = (u.hostname or "").lower()
+        if u.scheme != "https" or not host:
+            return None
+        ips = _resolve_cn_doh_ips(host)
+        if not ips:
+            return None
+        last_err: Exception | None = None
+        for ip_addr in ips[:2]:
+            ip_url = u._replace(netloc=ip_addr if u.port in (None, 443) else f"{ip_addr}:{u.port}").geturl()
+            hdrs = {
+                "Host": host,
+                "User-Agent": BROWSER_UA,
+                "Accept": accept,
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            }
+            if referer:
+                hdrs["Referer"] = referer
+            try:
+                return self._stream_douban_once(
+                    self.http,
+                    ip_url,
+                    limit,
+                    extra_headers=hdrs,
+                    extensions={"sni_hostname": host},
+                )
+            except httpx.TransportError as exc:
+                last_err = exc
+                continue
+        if last_err is not None:
+            raise last_err
+        return None
 
-    def fetch(self, user_id, statuses, max_pages=100, on_preview=None):
+    def _fetch_text(
+        self,
+        url: str,
+        limit: int = 2 * 1024 * 1024,
+        accept: str = _DOUBAN_HTML_ACCEPT,
+        referer: str = "",
+    ) -> str:
+        req_headers = {"Accept": accept}
+        if referer:
+            req_headers["Referer"] = referer
+        if self._custom_http:
+            return self._stream_douban_once(self.http, url, limit, extra_headers=req_headers)
+
+        host = (urlsplit(url).hostname or "").lower()
+        host_state = _classify_resolved_ip(host)
+        tried_doh = False
+        transport_err: httpx.TransportError | None = None
+
+        # 1) When Fake-IP (198.18.0.0/15) or DNS poison is active, bypass overseas TUN proxy via CN DoH real IP + TLS SNI
+        if host_state in ("fake_ip", "poisoned", "dns_error"):
+            tried_doh = True
+            try:
+                doh_res = self._fetch_via_cn_doh(url, limit, accept=accept, referer=referer)
+                if doh_res is not None:
+                    return doh_res
+            except DoubanRateLimitError:
+                raise
+            except httpx.TransportError as exc:
+                transport_err = exc
+
+        # 2) Normal domestic direct socket (trust_env=False, proxy=None)
+        try:
+            return self._stream_douban_once(self.http, url, limit, extra_headers=req_headers)
+        except DoubanRateLimitError:
+            # If transparent DNS routing sent domain traffic through an overseas proxy node, retry once via real CN CDN IP
+            if not tried_doh:
+                tried_doh = True
+                try:
+                    doh_res = self._fetch_via_cn_doh(url, limit, accept=accept, referer=referer)
+                    if doh_res is not None:
+                        return doh_res
+                except httpx.TransportError:
+                    pass
+            raise
+        except httpx.TransportError as exc:
+            transport_err = exc
+            if not tried_doh:
+                tried_doh = True
+                try:
+                    doh_res = self._fetch_via_cn_doh(url, limit, accept=accept, referer=referer)
+                    if doh_res is not None:
+                        return doh_res
+                except httpx.TransportError as doh_exc:
+                    transport_err = doh_exc
+
+        # 3) Last-resort fallback: isolated container or overseas network where direct route is unreachable
+        proxy_url = _discover_system_http_proxy(allow_port_probe=True)
+        if not proxy_url:
+            assert transport_err is not None
+            raise transport_err
+        with httpx.Client(
+            verify=_TLS_CTX,
+            timeout=_POOL_TIMEOUT,
+            limits=_POOL_LIMITS,
+            follow_redirects=False,
+            trust_env=False,
+            proxy=proxy_url,
+            headers={
+                "User-Agent": BROWSER_UA,
+                "Accept": accept,
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            },
+        ) as p_http:
+            return self._stream_douban_once(p_http, url, limit, extra_headers=req_headers)
+
+    def _fetch_html(self, url: str, limit: int = 2 * 1024 * 1024, referer: str = "") -> str:
+        return self._fetch_text(url, limit=limit, accept=_DOUBAN_HTML_ACCEPT, referer=referer)
+
+    def fetch_rss(self, user_id: str, statuses) -> list[dict]:
+        """Fetch latest user movie interests from Douban's official public RSS 2.0 feed."""
+        if not is_valid_douban_uid(user_id):
+            raise ValueError("豆瓣用户 ID 格式不正确")
+        wanted = set(statuses or ())
+        invalid = wanted - {"wish", "do", "collect"}
+        if invalid:
+            raise ValueError("未知豆瓣片单类型")
+        rss_url = f"https://www.douban.com/feed/people/{quote(user_id)}/interests"
+        xml_text = self._fetch_text(
+            rss_url,
+            limit=2 * 1024 * 1024,
+            accept=_DOUBAN_RSS_ACCEPT,
+            referer=f"https://www.douban.com/people/{quote(user_id)}/",
+        )
+        if re.search(r"sec\.douban\.com|访问豆瓣的方式有点像机器人|<title>\s*安全验证", xml_text, re.I):
+            raise DoubanRateLimitError(_DOUBAN_SEC_VERIFY_HINT)
+        try:
+            root = ET.fromstring(xml_text.lstrip("\ufeff \t\r\n"))
+        except ET.ParseError:
+            if re.search(r"captcha|安全验证|异常请求", xml_text, re.I):
+                raise DoubanRateLimitError(_DOUBAN_SEC_VERIFY_HINT) from None
+            raise ValueError("无法读取豆瓣官方 RSS 动态源") from None
+
+        channel = root.find("channel")
+        if channel is None:
+            raise ValueError("无法读取豆瓣官方 RSS 频道信息")
+
+        ch_title = (channel.findtext("title") or "").strip()
+        nick_m = re.match(r"^(.+?)\s*的收藏$", ch_title)
+        if nick_m:
+            nick = nick_m.group(1).strip()
+            if nick and nick != "我":
+                self.nickname = nick[:60]
+
+        raw_items = channel.findall("item")
+        self.rss_raw_count = len(raw_items)
+        parsed_items: dict[str, dict] = {}
+        sh_tz = ZoneInfo("Asia/Shanghai")
+
+        for item_el in raw_items:
+            link_txt = (item_el.findtext("link") or "").strip()
+            sub_m = re.match(r"^https?://movie\.douban\.com/subject/(\d+)/?", link_txt)
+            if not sub_m:
+                continue
+            subject_id = sub_m.group(1)
+            raw_item_title = (item_el.findtext("title") or "").strip()
+            matched_status = ""
+            film_title_raw = ""
+            for rx, st_code in _DOUBAN_RSS_STATUS_PREFIXES:
+                m_st = rx.match(raw_item_title)
+                if m_st:
+                    matched_status = st_code
+                    film_title_raw = m_st.group(1).strip()
+                    break
+            if not matched_status or matched_status not in wanted or not film_title_raw:
+                continue
+
+            parts = [v.strip() for v in film_title_raw.split(" / ") if v.strip()]
+            primary_title = parts[0] if parts else film_title_raw
+            if not primary_title:
+                continue
+
+            desc_html = item_el.findtext("description") or ""
+            cover_url = ""
+            if desc_html:
+                desc_soup = BeautifulSoup(desc_html, "html.parser")
+                img_el = desc_soup.select_one('img[src*="doubanio.com"]')
+                if img_el:
+                    cover_url = safe_poster_url(img_el.get("src", ""))
+
+            marked_date = ""
+            pub_raw = (item_el.findtext("pubDate") or "").strip()
+            if pub_raw:
+                try:
+                    dt = email.utils.parsedate_to_datetime(pub_raw)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=ZoneInfo("UTC"))
+                    marked_date = dt.astimezone(sh_tz).date().isoformat()
+                except Exception:
+                    marked_date = ""
+
+            parsed_items.setdefault(
+                subject_id,
+                {
+                    "subject_id": subject_id,
+                    "title": primary_title,
+                    "year": None,
+                    "douban_status": matched_status,
+                    "cover": cover_url,
+                    "marked_date": marked_date,
+                },
+            )
+        return list(parsed_items.values())
+
+    def fetch(self, user_id, statuses, max_pages=100, on_preview=None, incremental: bool = False):
         if not is_valid_douban_uid(user_id):
             raise ValueError("豆瓣用户 ID 格式不正确")
         items = {}
@@ -1164,6 +1466,7 @@ class DoubanSource:
                 raise ValueError("未知豆瓣片单类型")
             is_last_status = idx_status == len(statuses) - 1
             url = f"https://movie.douban.com/people/{quote(user_id)}/{status}"
+            prev_referer = f"https://www.douban.com/people/{quote(user_id)}/"
             visited = set()
             status_ids = set()
             tombstones = 0
@@ -1173,7 +1476,8 @@ class DoubanSource:
                 if url in visited:
                     raise ValueError("豆瓣分页循环，结果不完整")
                 visited.add(url)
-                text = self._fetch_html(url)
+                text = self._fetch_html(url, referer=prev_referer)
+                prev_referer = url
                 soup = BeautifulSoup(text, "html.parser")
                 if page == 0:
                     heading = soup.find("h1") or soup.find("title")
@@ -1188,7 +1492,7 @@ class DoubanSource:
                         if nick and nick != "我":
                             self.nickname = nick[:60]
                 if re.search(r"captcha|安全验证|异常请求|访问豆瓣的方式有点像机器人", text, re.I):
-                    raise DoubanRateLimitError("豆瓣要求验证，已停止同步；请稍后在豆瓣处理")
+                    raise DoubanRateLimitError(_DOUBAN_SEC_VERIFY_HINT)
                 containers = soup.select(".grid-view .item, .list-view .item") or soup.select(".item")
                 count = 0
                 page_tombstones = 0
@@ -1295,6 +1599,9 @@ class DoubanSource:
                     raise ValueError("豆瓣分页地址异常")
                 url = next_url
                 if page + 1 == max_pages:
+                    if incremental:
+                        verified_last_page = True
+                        break
                     if self.allow_truncate and (status_ids or tombstones):
                         self.snapshot["visibility_gap"] = True
                         self.snapshot["truncated"] = True
@@ -1302,7 +1609,7 @@ class DoubanSource:
                         break
                     raise ValueError("豆瓣分页超过限制，结果不完整")
                 self.sleep(0.5)
-            if declared_total is not None and len(status_ids) != declared_total:
+            if not incremental and declared_total is not None and len(status_ids) != declared_total:
                 accounted = len(status_ids) + tombstones
                 if (
                     not verified_last_page

@@ -35,6 +35,7 @@
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json",
+          "X-Cue-Request": "1",
         },
         body: JSON.stringify({ password }),
       });

@@ -22,7 +22,7 @@ MIRROR_BASE="${MIRROR_BASE%/}"
 MIRROR_HOST="${MIRROR_BASE#https://}"
 MIRROR_HOST="${MIRROR_HOST#http://}"
 MIRROR_HOST="${MIRROR_HOST%/}"
-TARGET_VERSION="2.0.3"
+TARGET_VERSION="2.1.2"
 url="http://127.0.0.1:${PORT}"
 
 local_health_body() {
@@ -340,15 +340,15 @@ uv_fast_install() {
 }
 
 pip_fast_install() {
-  local pip_bin="$1"
+  local py_bin="$1"
   local lock_file="$install_dir/requirements.lock"
   local mirror
 
   if [[ -f "$lock_file" ]]; then
     for mirror in "${PYPI_MIRRORS[@]}"; do
       echo "  -> 正在连接软件源 (${mirror}) 安装锁定组件..."
-      if "$pip_bin" install --disable-pip-version-check --only-binary=:all: -i "$mirror" "setuptools>=75" -r "$lock_file" \
-        && "$pip_bin" install --disable-pip-version-check --no-build-isolation --no-deps -e "$install_dir"; then
+      if "$py_bin" -m pip install --disable-pip-version-check --only-binary=:all: -i "$mirror" "setuptools>=75" -r "$lock_file" \
+        && "$py_bin" -m pip install --disable-pip-version-check --no-build-isolation --no-deps -e "$install_dir"; then
         return 0
       fi
       echo "  -> 锁定二进制包在当前源未命中或网络超时，尝试下一方式..."
@@ -357,7 +357,7 @@ pip_fast_install() {
 
   for mirror in "${PYPI_MIRRORS[@]}"; do
     echo "  -> 正在连接软件源 (${mirror}) 兼容安装组件..."
-    if "$pip_bin" install --disable-pip-version-check --progress-bar on -i "$mirror" -e "$install_dir"; then
+    if "$py_bin" -m pip install --disable-pip-version-check -i "$mirror" -e "$install_dir"; then
       return 0
     fi
     echo "  -> 当前镜像响应异常，正在自动切换备用源..."
@@ -373,7 +373,7 @@ bootstrap_with_uv() {
   elif [[ -x "$uv_dir/uv" ]]; then
     uv_bin="$uv_dir/uv"
   else
-    echo "本机未检测到 Python 3.11+，正在自动下载轻量独立运行引擎（免装 Xcode 与 Homebrew）..."
+    echo "正在自动下载轻量独立运行引擎（免装 Xcode 与 Homebrew）..."
     mkdir -p "$uv_dir"
     if ! (curl -LsSf --connect-timeout 6 --max-time 45 "${MIRROR_BASE}/uv-install.sh" | env UV_UNMANAGED_INSTALL="$uv_dir" sh >/dev/null 2>&1 \
       || curl -LsSf --connect-timeout 10 --max-time 60 "https://astral.sh/uv/install.sh" | env UV_UNMANAGED_INSTALL="$uv_dir" sh >/dev/null 2>&1); then
@@ -382,25 +382,57 @@ bootstrap_with_uv() {
     uv_bin="$uv_dir/uv"
   fi
   [[ -x "$uv_bin" ]] || return 1
+  if [[ -e "$VENV_DIR" ]] && ! "$VENV_DIR/bin/python" -c 'import sys' >/dev/null 2>&1; then
+    rm -rf "$VENV_DIR"
+  fi
   if [[ ! -x "$VENV_DIR/bin/python" ]]; then
     echo "[1/2] 正在通过高速镜像自动准备独立 Python 3.12 环境..."
-    if ! env UV_PYTHON_INSTALL_MIRROR="https://mirror.nju.edu.cn/github-release/indygreg/python-build-standalone" "$uv_bin" venv --python 3.12 "$VENV_DIR" 2>/dev/null; then
-      "$uv_bin" venv --python 3.12 "$VENV_DIR"
+    if ! env UV_PYTHON_INSTALL_MIRROR="https://mirror.nju.edu.cn/github-release/indygreg/python-build-standalone" "$uv_bin" venv --clear --seed --python 3.12 "$VENV_DIR" 2>/dev/null; then
+      rm -rf "$VENV_DIR"
+      "$uv_bin" venv --clear --seed --python 3.12 "$VENV_DIR"
     fi
   fi
   echo "[2/2] 正在通过高速镜像安装 Cue 组件..."
   uv_fast_install "$uv_bin"
 }
 
-if [[ ! -x "$VENV_DIR/bin/cinebridge" || "$FORCE_UPDATE" == "1" ]]; then
+venv_runtime_healthy() {
+  [[ -x "$VENV_DIR/bin/python" && -x "$VENV_DIR/bin/cinebridge" ]] \
+    && "$VENV_DIR/bin/python" -c 'import sys, cinebridge; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1
+}
+
+if ! venv_runtime_healthy || [[ "$FORCE_UPDATE" == "1" ]]; then
   if PYTHON_BIN="$(find_python311)"; then
+    if [[ -e "$VENV_DIR" ]] && ! "$VENV_DIR/bin/python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+      rm -rf "$VENV_DIR"
+    fi
     if [[ ! -x "$VENV_DIR/bin/python" ]]; then
       echo "[1/3] 首次运行：正在创建本地独立运行环境..."
-      "$PYTHON_BIN" -m venv "$VENV_DIR"
+      "$PYTHON_BIN" -m venv "$VENV_DIR" || rm -rf "$VENV_DIR"
     fi
-    echo "[2/3] 正在通过高速镜像安装依赖组件（约 15~30 秒）..."
-    pip_fast_install "$VENV_DIR/bin/pip"
-    echo "[3/3] 依赖安装完成！"
+    if [[ -x "$VENV_DIR/bin/python" ]] && ! "$VENV_DIR/bin/python" -m pip --version >/dev/null 2>&1; then
+      "$VENV_DIR/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 || true
+    fi
+    if [[ -x "$VENV_DIR/bin/python" ]] && "$VENV_DIR/bin/python" -m pip --version >/dev/null 2>&1; then
+      echo "[2/3] 正在通过高速镜像安装依赖组件（约 15~30 秒）..."
+      if pip_fast_install "$VENV_DIR/bin/python"; then
+        echo "[3/3] 依赖安装完成！"
+      else
+        echo "系统 Python 环境安装组件未通过，正在自动切换独立运行引擎..."
+        rm -rf "$VENV_DIR"
+        if ! bootstrap_with_uv; then
+          echo "自动准备 Python 3.12 失败，请先安装 Python 3.11+（https://www.python.org/downloads/）后重试。" >&2
+          exit 1
+        fi
+      fi
+    else
+      echo "系统 Python 环境安装组件未通过，正在自动切换独立运行引擎..."
+      rm -rf "$VENV_DIR"
+      if ! bootstrap_with_uv; then
+        echo "自动准备 Python 3.12 失败，请先安装 Python 3.11+（https://www.python.org/downloads/）后重试。" >&2
+        exit 1
+      fi
+    fi
   else
     if ! bootstrap_with_uv; then
       echo "自动准备 Python 3.12 失败，请先安装 Python 3.11+（https://www.python.org/downloads/）后重试。" >&2

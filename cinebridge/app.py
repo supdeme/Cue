@@ -1,5 +1,6 @@
 import base64
 import hmac
+import mimetypes
 import os
 import posixpath
 import re
@@ -47,7 +48,9 @@ from .core import (
     normalize_cloud_path,
     normalize_magnet,
     parse_host_header,
+    redact_webhook_url,
     torrent_magnet,
+    validate_webhook_url,
 )
 from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, Engine
 from .p115 import P115Direct, qr_image, qr_poll, qr_start
@@ -58,6 +61,18 @@ class DemoModeBlocked(Exception):
 
 
 REMOTE_COOKIE_NAME = "cue_remote_session"
+
+# Windows registry often maps .js to text/plain, breaking scripts under X-Content-Type-Options: nosniff
+mimetypes.init()
+for _ext, _mime in (
+    (".js", "application/javascript"),
+    (".mjs", "application/javascript"),
+    (".css", "text/css"),
+    (".svg", "image/svg+xml"),
+    (".webp", "image/webp"),
+    (".ico", "image/x-icon"),
+):
+    mimetypes.add_type(_mime, _ext, strict=True)
 AUTH_MAX_ATTEMPTS = 8
 AUTH_COOLDOWN_SECONDS = 60.0
 AUTH_WINDOW_SECONDS = 300.0
@@ -451,6 +466,19 @@ class RemoteAccessBody(Model):
     password: str = Field(default="", max_length=256)
 
 
+class WebhookSettingsBody(Model):
+    webhook_url: str = Field(default="", max_length=2048)
+    webhook_secret: str = Field(default="", max_length=512)
+    webhook_include_meta: bool = False
+    clear_secret: bool = False
+
+
+class WebhookTestBody(Model):
+    webhook_url: str | None = Field(default=None, max_length=2048)
+    webhook_secret: str | None = Field(default=None, max_length=512)
+    use_saved_secret: bool = True
+
+
 class Subscription(Model):
     id: str | None = None
     name: str = Field(min_length=1, max_length=100)
@@ -650,7 +678,7 @@ def create_app(
 
     def _is_same_origin(request: Request, origin: str) -> bool:
         sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        if sfs and sfs not in ("same-origin", "none"):
+        if sfs == "cross-site":
             return False
         parsed = urlsplit(origin)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -664,8 +692,9 @@ def create_app(
             p = u.port or (443 if default_scheme == "https" else 80)
             return h, p
 
+        strict_sfs_ok = not sfs or sfs in ("same-origin", "none")
         req_host = (request.headers.get("host") or "").strip()
-        if req_host:
+        if req_host and strict_sfs_ok:
             rh, rp = _norm_netloc(req_host, parsed.scheme)
             if (o_host, o_port) == (rh, rp):
                 return True
@@ -674,10 +703,20 @@ def create_app(
         if is_trusted_proxy_ip(client_ip):
             xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
             xfp = (request.headers.get("x-forwarded-proto") or parsed.scheme).split(",")[0].strip().lower()
-            if xfh:
+            if xfh and strict_sfs_ok:
                 fh, fp = _norm_netloc(xfh, xfp if xfp in ("http", "https") else parsed.scheme)
                 if o_host == fh and (o_port == fp or ":" not in xfh):
                     return True
+
+        # fnOS iOS App / local NAS reverse-proxy gateway: local nginx rewrites Host to 127.0.0.1:8766
+        # without X-Forwarded-Host while WebView sends LAN IP Origin + custom header X-Cue-Request: 1
+        # (custom header cannot be sent cross-origin without CORS preflight approval, blocking CSRF).
+        has_cue_hdr = (request.headers.get("x-cue-request") or "").strip() == "1"
+        if has_cue_hdr and sfs in ("", "same-origin", "same-site", "none"):
+            if not is_external_request(request) and not is_external_host(o_host):
+                return True
+            if _has_valid_remote_cookie(request) or _has_valid_admin_token(request):
+                return True
         return False
 
     class _CollapseSlashesMiddleware:
@@ -807,6 +846,10 @@ def create_app(
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         )
         req_p = request.url.path
+        if req_p.startswith("/static/") and req_p.endswith((".js", ".mjs")) and response.status_code == 200:
+            response.headers["Content-Type"] = "application/javascript; charset=utf-8"
+        elif req_p.startswith("/static/") and req_p.endswith(".css") and response.status_code == 200:
+            response.headers["Content-Type"] = "text/css; charset=utf-8"
         if (req_p.startswith("/api/posters/") or req_p.startswith("/static/posters/")) and response.status_code == 200:
             response.headers["Cache-Control"] = "public, max-age=604800"
         elif req_p.startswith("/static/") and req_p.endswith((".js", ".css", ".svg")) and response.status_code == 200:
@@ -1111,6 +1154,13 @@ def create_app(
         engine.trigger_search_async()
         return row
 
+    @app.delete("/api/watchlist/{wid}")
+    def watchlist_dismiss_one(wid: str):
+        _guard_demo()
+        with engine.lock:
+            store.dismiss_watchlist_item(wid)
+        return {"ok": True, "id": wid}
+
     poster_dir = store.directory / "posters"
     poster_guard = threading.Lock()
     poster_locks: dict[str, threading.Lock] = {}
@@ -1290,6 +1340,11 @@ def create_app(
                 "lan_url": "",
                 "remote_password_enabled": False,
                 "is_external_request": False,
+                "webhook": {
+                    "webhook_url": "",
+                    "has_webhook_secret": False,
+                    "webhook_include_meta": False,
+                },
                 "mode": "magnet",
                 "setup_done": True,
                 "has_115": False,
@@ -1323,6 +1378,7 @@ def create_app(
             "lan_url": _compute_lan_url(request),
             "remote_password_enabled": store.has_remote_password(),
             "is_external_request": _is_external,
+            "webhook": store.webhook_settings(private=False),
             "mode": mode or ("115" if drive else "magnet"),
             "setup_done": setup_done,
             "has_115": bool(drive),
@@ -1378,6 +1434,48 @@ def create_app(
             )
             resp.delete_cookie(key=REMOTE_COOKIE_NAME, path="/")
             return resp
+
+    @app.post("/api/cue/webhook")
+    def cue_save_webhook(body: WebhookSettingsBody):
+        _guard_demo()
+        with engine.lock:
+            saved = store.save_webhook_settings(
+                webhook_url=body.webhook_url,
+                webhook_secret=body.webhook_secret,
+                webhook_include_meta=body.webhook_include_meta,
+                clear_secret=body.clear_secret,
+            )
+        return {"ok": True, "webhook": saved}
+
+    @app.post("/api/webhook/test")
+    def webhook_test(body: WebhookTestBody | None = None):
+        _guard_demo()
+        saved = store.webhook_settings(private=True)
+        raw_url = (
+            body.webhook_url
+            if (body is not None and body.webhook_url is not None)
+            else saved["webhook_url"]
+        )
+        clean_url = validate_webhook_url(raw_url)
+        if not clean_url:
+            raise ValueError("请先填写有效的 Webhook 接收地址")
+        if body is not None and (body.webhook_secret or "").strip():
+            secret = body.webhook_secret.strip()
+        elif (body is None or body.use_saved_secret) and saved["webhook_secret"]:
+            secret = saved["webhook_secret"]
+        else:
+            secret = ""
+        res = engine.send_test_webhook(clean_url, secret)
+        if res.get("ok"):
+            return res
+        return JSONResponse(
+            {
+                "ok": False,
+                "status_code": res.get("status_code"),
+                "detail": res.get("message") or "Webhook 测试失败",
+            },
+            status_code=502,
+        )
 
     @app.post("/api/cue/mode")
     def cue_set_mode(body: CueModeBody, request: Request):
@@ -1716,6 +1814,12 @@ def create_app(
                 "version": __version__,
                 "demo_mode": True,
                 "mode": "magnet",
+                "webhook": {
+                    "enabled": False,
+                    "url": "",
+                    "has_secret": False,
+                    "include_meta": False,
+                },
                 "connections": [],
                 "subscriptions": 0,
                 "tasks_summary": {},
@@ -1723,10 +1827,17 @@ def create_app(
                 "recent_events": [],
             }
         conns = store.connections()
+        wh = store.webhook_settings(private=False)
         return {
             "app": "Cue",
             "version": __version__,
             "mode": store.get_setting("mode", ""),
+            "webhook": {
+                "enabled": bool(wh["webhook_url"]),
+                "url": redact_webhook_url(wh["webhook_url"]),
+                "has_secret": bool(wh["has_webhook_secret"]),
+                "include_meta": bool(wh["webhook_include_meta"]),
+            },
             "connections": [
                 {
                     "kind": c["kind"],

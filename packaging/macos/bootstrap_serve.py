@@ -28,6 +28,9 @@ def _watch_parent_stdin() -> None:
 
 
 def main() -> None:
+    extra_site = os.environ.get("CUE_BUNDLED_SITE", "").strip()
+    if extra_site and extra_site not in sys.path:
+        sys.path.insert(0, extra_site)
     args = list(sys.argv[1:])
     if "--watch-stdin" in args:
         args.remove("--watch-stdin")

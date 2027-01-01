@@ -17,7 +17,7 @@ import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -185,6 +185,126 @@ def is_usable_lan_host(hostname: str, in_container: bool | None = None) -> bool:
             return False
         return any(addr in net for net in _LAN_V4_NETS)
     return any(addr in net for net in _LAN_V6_NETS)
+
+
+_WEBHOOK_BLOCKED_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data",
+        "metadata.azure.internal",
+        "metadata.tencentyun.com",
+        "metadata.aliyuncs.com",
+    }
+)
+_WEBHOOK_BLOCKED_V4_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.100.100.200/32"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("255.255.255.255/32"),
+)
+_WEBHOOK_BLOCKED_V6_NETS = (
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+    ipaddress.ip_network("ff00::/8"),
+)
+_OBFUSCATED_IP_HOST_RE = re.compile(
+    r"^(?:[0-9]+|0x[0-9a-f]+|(?:0[0-7]*|0x[0-9a-f]+|[0-9]+)(?:\.(?:0[0-7]*|0x[0-9a-f]+|[0-9]+)){1,3})$",
+    re.I,
+)
+
+
+def is_blocked_webhook_ip(raw_ip: str | ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    try:
+        if isinstance(raw_ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+            addr = raw_ip
+        else:
+            s = str(raw_ip or "").strip().split("%")[0]
+            addr = ipaddress.ip_address(s)
+    except ValueError:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address):
+        if any(addr in net for net in _WEBHOOK_BLOCKED_V6_NETS) or addr.is_unspecified or addr.is_multicast or addr.is_link_local:
+            return True
+        if addr.ipv4_mapped is not None:
+            return is_blocked_webhook_ip(addr.ipv4_mapped)
+        if addr.sixtofour is not None:
+            return is_blocked_webhook_ip(addr.sixtofour)
+        if addr.teredo is not None:
+            return is_blocked_webhook_ip(addr.teredo[0]) or is_blocked_webhook_ip(addr.teredo[1])
+        return False
+    return (
+        addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_link_local
+        or any(addr in net for net in _WEBHOOK_BLOCKED_V4_NETS)
+    )
+
+
+def validate_webhook_url(raw: str) -> str:
+    val = str(raw if raw is not None else "").strip()
+    if not val:
+        return ""
+    if len(val) > 2048 or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in (" ", "\t") for ch in val):
+        raise ValueError("Webhook 地址格式不正确")
+    try:
+        u = urlsplit(val)
+        port = u.port
+    except ValueError:
+        raise ValueError("Webhook 地址格式或端口号不正确") from None
+    scheme = (u.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("Webhook 地址仅支持 http:// 或 https://")
+    if u.username or u.password or "@" in (u.netloc or "") or u.fragment:
+        raise ValueError("Webhook 地址不能内嵌账号密码或锚点，密钥请填写在签名密钥栏")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Webhook 地址端口号不正确")
+    raw_host = (u.hostname or "").strip().lower()
+    host = raw_host.rstrip(".")
+    if not host:
+        raise ValueError("Webhook 地址缺少有效主机名")
+    if host in _WEBHOOK_BLOCKED_HOSTS or host.endswith(".metadata.google.internal"):
+        raise ValueError("Webhook 地址不允许指向云元数据服务")
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        if _OBFUSCATED_IP_HOST_RE.fullmatch(host):
+            raise ValueError("Webhook 地址不支持非标准缩写或进制 IP 格式")
+        if host != "localhost" and not _SAFE_HOSTNAME_RE.fullmatch(host):
+            raise ValueError("Webhook 地址主机名格式不正确")
+    else:
+        if is_blocked_webhook_ip(addr):
+            raise ValueError("Webhook 地址不允许指向云元数据或受保护保留地址")
+    return val
+
+
+def redact_webhook_url(raw: str) -> str:
+    val = str(raw if raw is not None else "").strip()
+    if not val:
+        return ""
+    try:
+        u = urlsplit(val)
+        port = u.port
+    except ValueError:
+        return ""
+    scheme = (u.scheme or "").lower()
+    host = (u.hostname or "").strip().lower()
+    if scheme not in ("http", "https") or not host:
+        return ""
+    host_fmt = f"[{host}]" if ":" in host else host
+    netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+    safe_path = re.sub(r"/bot\d+:[A-Za-z0-9_-]+", "/bot***", u.path or "")
+    safe_query = ""
+    if u.query:
+        pairs = parse_qsl(u.query, keep_blank_values=True)
+        if pairs:
+            safe_query = "&".join(f"{k}=***" if k else "***" for k, _ in pairs)
+        else:
+            safe_query = "***"
+    return urlunsplit((scheme, netloc, safe_path, safe_query, ""))
 
 
 def hash_remote_password(password: str, salt: bytes | None = None) -> str:
@@ -479,6 +599,10 @@ class Store:
                     db.execute("ALTER TABLE watchlist ADD COLUMN best_name TEXT NOT NULL DEFAULT ''")
                 if "best_resolution" not in columns:
                     db.execute("ALTER TABLE watchlist ADD COLUMN best_resolution INTEGER NOT NULL DEFAULT 0")
+                task_columns = {r[1] for r in db.execute("PRAGMA table_info(tasks)")}
+                if "webhook_notified" not in task_columns:
+                    db.execute("ALTER TABLE tasks ADD COLUMN webhook_notified INTEGER NOT NULL DEFAULT 0")
+                    db.execute("UPDATE tasks SET webhook_notified=1 WHERE status='completed'")
         except PermissionError as exc:
             raise PermissionError(perm_msg) from exc
         except sqlite3.OperationalError as exc:
@@ -549,6 +673,73 @@ class Store:
     def all_settings(self):
         with self.db() as db:
             return {r[0]: r[1] for r in db.execute("SELECT key,value FROM settings")}
+
+    def _decode_webhook_blob(self, raw_enc: str) -> dict:
+        if not raw_enc:
+            return {"webhook_url": "", "webhook_secret": "", "webhook_include_meta": False, "broken": False}
+        try:
+            obj = json.loads(self.cipher.decrypt(raw_enc.encode("utf-8")))
+            if not isinstance(obj, dict):
+                raise ValueError("invalid webhook config")
+            return {
+                "webhook_url": str(obj.get("webhook_url") or "").strip(),
+                "webhook_secret": str(obj.get("webhook_secret") or ""),
+                "webhook_include_meta": bool(obj.get("webhook_include_meta", False)),
+                "broken": False,
+            }
+        except (InvalidToken, ValueError, TypeError):
+            return {"webhook_url": "", "webhook_secret": "", "webhook_include_meta": False, "broken": True}
+
+    def webhook_settings(self, private: bool = False) -> dict:
+        raw_enc = self.get_setting("webhook_config", "")
+        cfg = self._decode_webhook_blob(raw_enc)
+        secret = cfg["webhook_secret"]
+        out = {
+            "webhook_url": cfg["webhook_url"],
+            "has_webhook_secret": bool(secret),
+            "webhook_include_meta": cfg["webhook_include_meta"],
+        }
+        if private:
+            out["webhook_secret"] = secret
+        return out
+
+    def save_webhook_settings(
+        self,
+        webhook_url: str = "",
+        webhook_secret: str | None = None,
+        webhook_include_meta: bool = False,
+        clear_secret: bool = False,
+    ) -> dict:
+        clean_url = validate_webhook_url(webhook_url)
+        sec_in = str(webhook_secret if webhook_secret is not None else "").strip()
+        if len(sec_in) > 512:
+            raise ValueError("Webhook 签名密钥长度不能超过 512 字符")
+        with self.write_db() as db:
+            row = db.execute("SELECT value FROM settings WHERE key='webhook_config'").fetchone()
+            old = self._decode_webhook_blob(row[0] if row else "")
+            if clear_secret:
+                final_secret = ""
+            elif sec_in:
+                final_secret = sec_in
+            elif not old["broken"]:
+                final_secret = old["webhook_secret"]
+            else:
+                final_secret = ""
+            payload = {
+                "webhook_url": clean_url,
+                "webhook_secret": final_secret,
+                "webhook_include_meta": bool(webhook_include_meta),
+            }
+            encrypted = self.cipher.encrypt(json.dumps(payload).encode("utf-8")).decode("ascii")
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES ('webhook_config', ?)",
+                (encrypted,),
+            )
+        return {
+            "webhook_url": clean_url,
+            "has_webhook_secret": bool(final_secret),
+            "webhook_include_meta": bool(webhook_include_meta),
+        }
 
     def has_remote_password(self) -> bool:
         return bool(self.get_setting("remote_password_hash", ""))
@@ -730,7 +921,7 @@ class Store:
                 tid, old_status = existing[0], existing[1]
                 if old_status in ("cancelled", "failed"):
                     db.execute(
-                        "UPDATE tasks SET title=?,magnet=?,folder=?,status='queued',progress=0,message='已重新提交',updated=? WHERE id=?",
+                        "UPDATE tasks SET title=?,magnet=?,folder=?,status='queued',progress=0,message='已重新提交',webhook_notified=0,updated=? WHERE id=?",
                         (title[:200], canonical_magnet, folder, now, tid),
                     )
             else:
@@ -811,6 +1002,7 @@ class Store:
     @staticmethod
     def _decode_task(row):
         out = dict(row)
+        out.pop("webhook_notified", None)
         try:
             files = json.loads(out["files"])
             out["files"] = files if isinstance(files, list) else []
@@ -834,12 +1026,22 @@ class Store:
             raise ValueError("非法任务更新")
         if "files" in fields:
             fields["files"] = json.dumps(fields["files"])
+        if fields.get("status") == "queued":
+            fields["webhook_notified"] = 0
         fields["updated"] = time.time()
         with self.db() as db:
             db.execute(
                 "UPDATE tasks SET " + ",".join(k + "=?" for k in fields) + " WHERE id=?",
                 (*fields.values(), tid),
             )
+
+    def claim_task_webhook_notify(self, tid: str) -> bool:
+        with self.write_db() as db:
+            cur = db.execute(
+                "UPDATE tasks SET webhook_notified=1 WHERE id=? AND status='completed' AND webhook_notified=0",
+                (tid,),
+            )
+            return cur.rowcount == 1
 
     def claim(self):
         with self.write_db() as db:
@@ -979,6 +1181,42 @@ class Store:
         except ValueError:
             return None
 
+    def resource_by_info_hash(self, info_hash: str) -> dict | None:
+        h = str(info_hash or "").strip().lower()
+        if not h:
+            return None
+        if self.demo_mode:
+            with self._demo_lock:
+                for entry in reversed(self._demo_resources.values()):
+                    if str(entry.get("info_hash") or "").lower() == h:
+                        out = dict(entry)
+                        out.pop("_created", None)
+                        return out
+            return None
+        with self.db() as db:
+            rows = db.execute(
+                "SELECT data FROM resources WHERE instr(lower(data), ?) > 0 ORDER BY created DESC LIMIT 20",
+                (h,),
+            ).fetchall()
+        for r in rows:
+            with contextlib.suppress(ValueError, TypeError):
+                obj = json.loads(r[0])
+                if isinstance(obj, dict):
+                    if str(obj.get("info_hash") or "").lower() == h:
+                        return obj
+                    raw_mag = obj.get("magnet")
+                    if isinstance(raw_mag, str) and raw_mag.strip()[:8].lower() == "magnet:?":
+                        if normalize_magnet(raw_mag)[1] == h:
+                            return obj
+        return None
+
+    def watchlist_by_task_id(self, tid: str) -> dict | None:
+        if not tid:
+            return None
+        with self.db() as db:
+            row = db.execute("SELECT * FROM watchlist WHERE task_id=? ORDER BY rowid DESC LIMIT 1", (tid,)).fetchone()
+            return dict(row) if row else None
+
     def imported_resources(self, query):
         needle = query.casefold()
         norm_needle = re.sub(r"[^\w]|_", "", needle)
@@ -1064,7 +1302,29 @@ class Store:
 
     def watchlist(self):
         with self.db() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM watchlist ORDER BY rowid DESC")]
+            return [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM watchlist WHERE status != 'dismissed' ORDER BY rowid DESC"
+                )
+            ]
+
+    def dismiss_watchlist_item(self, wid: str):
+        with self.write_db() as db:
+            row = db.execute("SELECT id, task_id FROM watchlist WHERE id=?", (wid,)).fetchone()
+            if not row:
+                raise ValueError("想看条目不存在")
+            tid = row["task_id"]
+            if tid:
+                db.execute(
+                    "UPDATE tasks SET status='cancelled', message='已随片单条目移除而取消' "
+                    "WHERE id=? AND status='queued'",
+                    (tid,),
+                )
+            db.execute(
+                "UPDATE watchlist SET status='dismissed', task_id=NULL WHERE id=?",
+                (wid,),
+            )
 
     def watchlist_item(self, wid):
         with self.db() as db:
