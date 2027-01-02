@@ -136,7 +136,7 @@ if ((-not [int]::TryParse($RawPort, [ref]$PortNum)) -or ($PortNum -lt 1) -or ($P
 }
 $Port = "$PortNum"
 $MirrorBase = if ($env:CUE_MIRROR_BASE) { $env:CUE_MIRROR_BASE.TrimEnd("/") } else { "https://cue.mukicheung.com" }
-$TargetVersion = "2.1.2"
+$TargetVersion = "2.1.3"
 $Url = "http://127.0.0.1:$Port"
 
 if ((-not $ForceUpdate) -and (Test-CueHealth $Url) -and (-not (Test-CueVersionCurrent $Url $TargetVersion))) {

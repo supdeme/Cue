@@ -72,7 +72,7 @@ flowchart LR
 无需打开终端、无需安装 Docker 或 Python，下载 `.dmg` 拖入 `Applications` 双击即可常驻右上角菜单栏并自动打开主界面：
 
 - **国内高速直下（免代理）**：[**下载 Cue-Mac.dmg**](https://cue.mukicheung.com/Cue-Mac.dmg)
-- **GitHub 官方源**：[前往 Releases 下载 `Cue-Mac-v2.1.2.dmg`](https://github.com/Mukicheung/Cue/releases/latest)
+- **GitHub 官方源**：[前往 Releases 下载 `Cue-Mac-v2.1.3.dmg`](https://github.com/Mukicheung/Cue/releases/latest)
 
 <details>
 <summary>偏好命令行或运行在 Linux 服务器？展开查看一行命令部署</summary>
@@ -92,7 +92,7 @@ curl -fsSL https://raw.githubusercontent.com/Mukicheung/Cue/main/scripts/install
 无需配环境、无黑色命令行窗口，下载解压后双击 `Cue.exe` 即可常驻右下角系统托盘并自动唤起网页（支持开机静默自启）：
 
 - **国内高速直下（免代理）**：[**下载 Cue-Windows.zip**](https://cue.mukicheung.com/Cue-Windows.zip)
-- **GitHub 官方源**：[前往 Releases 下载 `Cue-Windows-x64-v2.1.2.zip`](https://github.com/Mukicheung/Cue/releases/latest)
+- **GitHub 官方源**：[前往 Releases 下载 `Cue-Windows-x64-v2.1.3.zip`](https://github.com/Mukicheung/Cue/releases/latest)
 
 <details>
 <summary>偏好 PowerShell 一行命令安装或升级？展开查看</summary>
@@ -108,7 +108,7 @@ irm https://cue.mukicheung.com/install.ps1 | iex
 飞牛用户无需折腾 Docker 网络，下载 `.fpk` 套件包后，打开飞牛桌面「**应用中心 → 左下角手动安装**」上传即可离线秒装，安装完成后飞牛桌面直接生成 **Cue** 快捷图标：
 
 - **国内高速直下（免代理）**：[**下载 Cue-fnOS.fpk**](https://cue.mukicheung.com/Cue-fnOS.fpk)
-- **GitHub 官方源**：[前往 Releases 下载 `Cue-fnOS-x86_64-v2.1.2.fpk`](https://github.com/Mukicheung/Cue/releases/latest)
+- **GitHub 官方源**：[前往 Releases 下载 `Cue-fnOS-x86_64-v2.1.3.fpk`](https://github.com/Mukicheung/Cue/releases/latest)
 
 ### 4. 极空间（ZOS）· 绿联 NAS（UGOS Pro）· 飞牛 Docker Compose 部署
 

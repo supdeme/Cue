@@ -61,6 +61,10 @@ _COMMON_LOCAL_HTTP_PROXY_PORTS = (7897, 7890, 7891, 10809, 1080, 20171)
 _CN_DOH_ENDPOINTS = (
     "https://223.5.5.5/resolve",
     "https://223.6.6.6/resolve",
+    "https://1.12.12.12/resolve",
+)
+_BUILTIN_GATEWAY_HOSTS = frozenset(
+    filter(None, ((urlsplit(m).hostname or "").lower() for m in BUILTIN_GATEWAY_MIRRORS))
 )
 _CN_DOH_CACHE_TTL = 600.0
 _CN_DOH_LOCK = threading.Lock()
@@ -85,12 +89,13 @@ def _is_usable_public_ipv4(addr: str) -> bool:
 
 
 def _resolve_cn_doh_ips(host: str) -> list[str]:
-    """Resolve real mainland China CDN IPv4 for douban.com via Alibaba IP DoH (bypasses Fake-IP 198.18.0.0/15)."""
+    """Resolve real public IPv4 via Alibaba/Tencent IP DoH (bypasses Fake-IP 198.18.0.0/15 & ISP DNS)."""
     clean_host = (host or "").strip().lower().rstrip(".")
     if not clean_host or not (
         clean_host == "douban.com"
         or clean_host.endswith(".douban.com")
         or clean_host.endswith(".doubanio.com")
+        or clean_host in _BUILTIN_GATEWAY_HOSTS
     ):
         return []
     now = time.time()
@@ -610,8 +615,18 @@ class GatewaySource:
                 ordered.append(m)
         return ordered
 
-    def _post_once(self, http_client, url: str, body: dict, req_headers: dict) -> dict:
-        with http_client.stream("POST", url, json=body, headers=req_headers) as response:
+    def _post_once(
+        self,
+        http_client,
+        url: str,
+        body: dict,
+        req_headers: dict,
+        extensions: dict | None = None,
+    ) -> dict:
+        stream_kwargs = {"json": body, "headers": req_headers}
+        if extensions:
+            stream_kwargs["extensions"] = extensions
+        with http_client.stream("POST", url, **stream_kwargs) as response:
             messages = {
                 400: "搜索关键词包含不支持的字符，请换个词试试",
                 401: "网关授权已失效，请更新访问令牌",
@@ -633,6 +648,36 @@ class GatewaySource:
                 return json.loads(raw)
             except json.JSONDecodeError:
                 raise ValueError("云端网关响应格式异常，请稍后重试") from None
+
+    def _post_via_cn_doh(
+        self, bases: list[str], path: str, body: dict, req_headers: dict
+    ) -> tuple[str, dict] | None:
+        seen_targets: set[tuple[str, str]] = set()
+        for base in bases:
+            u = urlsplit(base)
+            host = (u.hostname or "").lower().rstrip(".")
+            if u.scheme != "https" or host not in _BUILTIN_GATEWAY_HOSTS:
+                continue
+            ips = _resolve_cn_doh_ips(host)
+            for ip_addr in ips[:2]:
+                if (host, ip_addr) in seen_targets:
+                    continue
+                seen_targets.add((host, ip_addr))
+                netloc = ip_addr if u.port in (None, 443) else f"{ip_addr}:{u.port}"
+                ip_url = u._replace(netloc=netloc).geturl().rstrip("/") + path
+                hdrs = {**req_headers, "Host": host}
+                try:
+                    out = self._post_once(
+                        self.http,
+                        ip_url,
+                        body,
+                        hdrs,
+                        extensions={"sni_hostname": host},
+                    )
+                    return base, out
+                except httpx.HTTPError:
+                    continue
+        return None
 
     def api(self, path, body):
         global _PREFERRED_GATEWAY_BASE
@@ -686,6 +731,8 @@ class GatewaySource:
             for base in bases:
                 plans.append((base, self.http))
 
+        saw_transport_err = False
+        saw_status_err = False
         for idx, (base, h_client) in enumerate(plans):
             url = base + path
             for attempt in range(2 if idx == 0 else 1):
@@ -695,12 +742,30 @@ class GatewaySource:
                         _PREFERRED_GATEWAY_BASE = base
                     return out
                 except (httpx.ConnectTimeout, httpx.ConnectError, httpx.RemoteProtocolError):
+                    saw_transport_err = True
                     if attempt == 0 and idx == 0 and len(plans) == 1:
                         time.sleep(0.15)
                         continue
                     break
-                except httpx.HTTPError:
+                except httpx.HTTPStatusError:
+                    saw_status_err = True
                     break
+                except httpx.HTTPError:
+                    saw_transport_err = True
+                    break
+
+        if saw_transport_err:
+            doh_hit = self._post_via_cn_doh(bases, path, body, req_headers)
+            if doh_hit is not None:
+                hit_base, out = doh_hit
+                if hit_base in BUILTIN_GATEWAY_MIRRORS:
+                    _PREFERRED_GATEWAY_BASE = hit_base
+                return out
+
+        if saw_transport_err and not saw_status_err:
+            raise ValueError(
+                "无法连接云端片源网关，请检查本机/Docker 外网连接、DNS 或代理软件规则"
+            ) from None
         raise ValueError("云端网关暂不可用，请稍后重试") from None
 
     def search(self, query):

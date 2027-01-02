@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -12,11 +13,12 @@ import threading
 import time
 import uuid
 from datetime import datetime
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import httpx
 
+from . import __version__
 from .cd2 import CD2
 from .connectors import (
     _TLS_CTX,
@@ -31,6 +33,7 @@ from .connectors import (
 )
 from .core import (
     clean_folder_title,
+    detect_webhook_provider,
     is_blocked_webhook_ip,
     is_safe_user_error,
     normalize_magnet,
@@ -41,9 +44,15 @@ from .p115 import P115AuthError, P115Direct
 DRIVE_KINDS = ("p115", "cd2")
 DEFAULT_PUBLIC_GATEWAY = "https://cue-api.nyork.cn"
 BUILTIN_SOURCE_ID = "builtin-gateway"
-WEBHOOK_USER_AGENT = "Cue-Webhook/2.1.2"
+WEBHOOK_USER_AGENT = f"Cue-Webhook/{__version__}"
 WEBHOOK_TIMEOUT = 5.0
 WEBHOOK_RETRY_DELAY = 1.5
+_WEBHOOK_PROVIDER_LABELS = {
+    "wecom": "企业微信",
+    "feishu": "飞书",
+    "dingtalk": "钉钉",
+    "generic": "通用 JSON",
+}
 _ORIG_DOUBAN_FETCH = DoubanSource.fetch
 _HTML_POLL_INTERVAL = 6 * 3600
 
@@ -285,6 +294,138 @@ class Engine:
             headers["X-Cue-Signature"] = f"sha256={sig_hex}"
         return raw_body_bytes, headers
 
+    @staticmethod
+    def _format_bot_webhook_text(event_name: str, payload: dict, include_meta: bool = False) -> str:
+        if event_name == "webhook.test":
+            return "Cue 通知：完成事件 Webhook 连通测试成功"
+        if include_meta and payload.get("title"):
+            title_str = str(payload["title"]).strip()
+            yr = payload.get("year")
+            res = str(payload.get("resolution") or "").strip().upper()
+            film_label = f"《{title_str} ({yr})》" if yr else f"《{title_str}》"
+            spec_part = f" [{res}]" if res else ""
+            return f"Cue 通知：{film_label}{spec_part} 已完成入库"
+        short_tid = str(payload.get("task_id") or "")[:8] or "done"
+        return f"Cue 通知：有 1 个观影任务已完成入库（任务 #{short_tid}）"
+
+    @classmethod
+    def _prepare_webhook_delivery(
+        cls,
+        url: str,
+        event_name: str,
+        payload: dict,
+        secret: str = "",
+        include_meta: bool = False,
+        ts_ms: int | None = None,
+    ) -> tuple[str, str, bytes, dict[str, str]]:
+        provider = detect_webhook_provider(url) or "generic"
+        if provider == "generic":
+            body_bytes, headers = cls._build_webhook_request(event_name, payload, secret)
+            return provider, url, body_bytes, headers
+
+        text = cls._format_bot_webhook_text(event_name, payload, include_meta=include_meta)
+        sec = (secret or "").strip()
+        target_url = url
+
+        if provider == "wecom":
+            bot_payload: dict[str, object] = {"msgtype": "text", "text": {"content": text}}
+        elif provider == "feishu":
+            bot_payload = {"msg_type": "text", "content": {"text": text}}
+            if sec:
+                ts_sec = str(int(payload.get("timestamp") or time.time()))
+                str_to_sign = f"{ts_sec}\n{sec}"
+                sig = base64.b64encode(
+                    hmac.new(str_to_sign.encode("utf-8"), b"", hashlib.sha256).digest()
+                ).decode("ascii")
+                bot_payload["timestamp"] = ts_sec
+                bot_payload["sign"] = sig
+        else:  # dingtalk
+            bot_payload = {"msgtype": "text", "text": {"content": text}}
+            if sec:
+                eff_ms = (
+                    int(ts_ms)
+                    if ts_ms is not None
+                    else int(float(payload.get("timestamp") or time.time()) * 1000)
+                )
+                ms_str = str(eff_ms)
+                str_to_sign = f"{ms_str}\n{sec}"
+                sig = base64.b64encode(
+                    hmac.new(
+                        sec.encode("utf-8"), str_to_sign.encode("utf-8"), hashlib.sha256
+                    ).digest()
+                ).decode("ascii")
+                u = urlsplit(url)
+                base_pairs = [
+                    (k, v)
+                    for k, v in parse_qsl(u.query, keep_blank_values=True)
+                    if k not in ("timestamp", "sign")
+                ]
+                base_pairs.extend([("timestamp", ms_str), ("sign", sig)])
+                target_url = urlunsplit((u.scheme, u.netloc, u.path, urlencode(base_pairs), ""))
+
+        raw_bytes = json.dumps(bot_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": WEBHOOK_USER_AGENT,
+        }
+        return provider, target_url, raw_bytes, headers
+
+    @staticmethod
+    def _evaluate_webhook_response(
+        provider: str, status_code: int, body_text: str = ""
+    ) -> tuple[bool, str]:
+        label = _WEBHOOK_PROVIDER_LABELS.get(provider, "接收端")
+        if 300 <= status_code < 400:
+            return False, f"接收端返回了重定向（HTTP {status_code}），请直接填写最终接收地址"
+
+        if provider in ("wecom", "feishu", "dingtalk"):
+            if status_code != 200:
+                return (
+                    False,
+                    f"{label}机器人返回 HTTP {status_code}（仅 HTTP 200 视为成功），请检查 Webhook 地址",
+                )
+            try:
+                obj = json.loads(body_text or "")
+            except ValueError:
+                return False, f"{label}机器人响应格式异常（HTTP 200 非 JSON），请检查 Webhook 地址"
+            if not isinstance(obj, dict):
+                return False, f"{label}机器人响应格式异常，请检查 Webhook 地址"
+
+            if provider in ("wecom", "dingtalk"):
+                errcode = obj.get("errcode")
+                if errcode is None or errcode != 0:
+                    if provider == "dingtalk" and errcode == 310000:
+                        return (
+                            False,
+                            "钉钉机器人安全校验未通过（errcode=310000），请检查加签密钥（SEC...）或自定义关键词（建议包含“Cue”）",
+                        )
+                    if provider == "wecom" and errcode == 93000:
+                        return (
+                            False,
+                            "企业微信机器人 key 无效或已停用（errcode=93000），请检查 Webhook 地址",
+                        )
+                    return (
+                        False,
+                        f"{label}机器人返回错误（errcode={errcode}），请检查机器人配置与密钥",
+                    )
+                return True, f"测试通知已送达{label}群机器人（HTTP 200）"
+
+            feishu_code = obj.get("code") if "code" in obj else obj.get("StatusCode")
+            if feishu_code is None or feishu_code != 0:
+                if feishu_code == 19021:
+                    return False, "飞书机器人签名校验失败（code=19021），请核对签名密钥"
+                if feishu_code == 19024:
+                    return (
+                        False,
+                        "飞书机器人关键词校验未通过（code=19024），请包含关键词“Cue”或改用签名校验",
+                    )
+                return False, f"飞书机器人返回错误（code={feishu_code}），请检查 Webhook 地址与安全设置"
+            return True, "测试通知已送达飞书群机器人（HTTP 200）"
+
+        if 200 <= status_code < 300:
+            return True, f"测试通知已送达（HTTP {status_code}）"
+        return False, f"接收端返回 HTTP {status_code}，请检查接收端接口或签名密钥"
+
     def _verify_webhook_target_dns(self, url: str) -> str:
         clean_url = validate_webhook_url(url)
         if not clean_url:
@@ -309,7 +450,9 @@ class Engine:
                 raise ValueError("Webhook 域名解析命中受保护的云元数据或保留地址，已拦截")
         return clean_url
 
-    def _post_webhook_once(self, url: str, body_bytes: bytes, headers: dict[str, str]) -> int:
+    def _post_webhook_once(
+        self, url: str, body_bytes: bytes, headers: dict[str, str]
+    ) -> tuple[int, str]:
         clean_url = self._verify_webhook_target_dns(url)
         http_client = (
             self.webhook_http_factory()
@@ -323,56 +466,59 @@ class Engine:
         )
         try:
             resp = http_client.post(clean_url, content=body_bytes, headers=headers)
-            return int(resp.status_code)
+            raw_text = (resp.text or "")[:8192]
+            return int(resp.status_code), raw_text
         finally:
             if hasattr(http_client, "close"):
                 http_client.close()
 
-    def send_test_webhook(self, url: str, secret: str = "") -> dict:
+    def send_test_webhook(
+        self, url: str, secret: str = "", include_meta: bool = False
+    ) -> dict:
         clean_url = validate_webhook_url(url)
         if not clean_url:
             raise ValueError("请先填写有效的 Webhook 接收地址")
+        now_f = time.time()
         event_id = uuid.uuid4().hex
-        ts = int(time.time())
+        ts = int(now_f)
         payload = {
             "event": "webhook.test",
             "event_id": event_id,
             "timestamp": ts,
             "status": "ok",
         }
-        body_bytes, headers = self._build_webhook_request("webhook.test", payload, secret)
+        provider, target_url, body_bytes, headers = self._prepare_webhook_delivery(
+            clean_url,
+            "webhook.test",
+            payload,
+            secret=secret,
+            include_meta=include_meta,
+            ts_ms=int(now_f * 1000),
+        )
         try:
-            code = self._post_webhook_once(clean_url, body_bytes, headers)
+            code, resp_text = self._post_webhook_once(target_url, body_bytes, headers)
         except ValueError:
             raise
         except (httpx.TimeoutException, TimeoutError):
             return {
                 "ok": False,
+                "provider": provider,
                 "status_code": None,
                 "message": "测试连接超时（5 秒未响应），请检查接收端地址与端口",
             }
         except Exception:
             return {
                 "ok": False,
+                "provider": provider,
                 "status_code": None,
                 "message": "测试连接失败，请确认接收端服务已启动且网络可达",
             }
-        if 200 <= code < 300:
-            return {
-                "ok": True,
-                "status_code": code,
-                "message": f"测试通知已送达（HTTP {code}）",
-            }
-        if 300 <= code < 400:
-            return {
-                "ok": False,
-                "status_code": code,
-                "message": f"接收端返回了重定向（HTTP {code}），请直接填写最终接收地址",
-            }
+        ok, msg = self._evaluate_webhook_response(provider, code, resp_text)
         return {
-            "ok": False,
+            "ok": ok,
+            "provider": provider,
             "status_code": code,
-            "message": f"接收端返回 HTTP {code}，请检查接收端接口或签名密钥",
+            "message": msg,
         }
 
     @staticmethod
@@ -463,8 +609,10 @@ class Engine:
             clean_url = validate_webhook_url(raw_url)
             if not clean_url:
                 return
+            now_f = time.time()
             event_id = uuid.uuid4().hex
-            ts = int(time.time())
+            ts = int(now_f)
+            inc_meta = bool(cfg.get("webhook_include_meta"))
             payload: dict[str, object] = {
                 "event": "task.completed",
                 "event_id": event_id,
@@ -472,10 +620,15 @@ class Engine:
                 "status": "completed",
                 "task_id": tid,
             }
-            if cfg.get("webhook_include_meta"):
+            if inc_meta:
                 payload.update(self._extract_task_media_meta(task))
-            body_bytes, headers = self._build_webhook_request(
-                "task.completed", payload, cfg.get("webhook_secret", "")
+            provider, target_url, body_bytes, headers = self._prepare_webhook_delivery(
+                clean_url,
+                "task.completed",
+                payload,
+                secret=cfg.get("webhook_secret", ""),
+                include_meta=inc_meta,
+                ts_ms=int(now_f * 1000),
             )
         except Exception:
             with contextlib.suppress(Exception):
@@ -489,14 +642,16 @@ class Engine:
                         if self.stop_event.is_set():
                             return
                         try:
-                            code = self._post_webhook_once(clean_url, body_bytes, headers)
-                            if 200 <= code < 300:
+                            code, resp_text = self._post_webhook_once(target_url, body_bytes, headers)
+                            ok, err_detail = self._evaluate_webhook_response(provider, code, resp_text)
+                            if ok:
                                 return
                             if 500 <= code < 600 and attempt == 0 and not self.stop_event.is_set():
                                 if self._webhook_retry_delay > 0:
                                     self.stop_event.wait(self._webhook_retry_delay)
                                 continue
-                            self.store.event(f"Webhook 通知未成功（HTTP {code}），入库任务不受影响")
+                            reason = err_detail if provider != "generic" else f"HTTP {code}"
+                            self.store.event(f"Webhook 通知未成功（{reason}），入库任务不受影响")
                             return
                         except (httpx.TimeoutException, TimeoutError):
                             if attempt == 0 and not self.stop_event.is_set():

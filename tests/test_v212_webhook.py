@@ -152,7 +152,7 @@ def test_webhook_minimal_payload_and_strict_idempotency_across_polls(tmp_path):
     headers, raw_bytes, method = received[0]
     assert method == "POST"
     assert headers["content-type"] == "application/json; charset=utf-8"
-    assert headers["user-agent"] == "Cue-Webhook/2.1.2"
+    assert headers["user-agent"] == "Cue-Webhook/2.1.3"
     assert headers["x-cue-event"] == "task.completed"
     assert "x-cue-signature" not in headers
 
@@ -510,7 +510,7 @@ def test_webhook_test_endpoint_and_ssrf_csrf_guards(tmp_path, monkeypatch):
     assert t_payload["event"] == "webhook.test"
     assert t_payload["status"] == "ok"
     assert t_hdrs["x-cue-event"] == "webhook.test"
-    assert t_hdrs["user-agent"] == "Cue-Webhook/2.1.2"
+    assert t_hdrs["user-agent"] == "Cue-Webhook/2.1.3"
     exp_sig = hmac.new(
         b"my_test_secret",
         f"{t_hdrs['x-cue-timestamp']}.{t_hdrs['x-cue-event-id']}.{t_raw}".encode("utf-8"),
@@ -555,12 +555,13 @@ def test_diagnostics_redacts_webhook_secret_and_query_tokens_and_index_uses_v212
     assert "key_777" not in diag_raw
     assert diag["webhook"] == {
         "enabled": True,
+        "provider": "generic",
         "url": "http://192.168.31.88:3001/api/v1/webhook?token=***&apikey=***",
         "has_secret": True,
         "include_meta": True,
     }
 
-    # Verify index.html static cache-busting query string is updated to ?v=2.1.2
+    # Verify index.html static cache-busting query string is updated to ?v=2.1.3
     html = client.get("/").text
-    assert "/static/style.css?v=2.1.2" in html
-    assert "/static/app.js?v=2.1.2" in html
+    assert "/static/style.css?v=2.1.3" in html
+    assert "/static/app.js?v=2.1.3" in html

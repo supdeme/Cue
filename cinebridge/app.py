@@ -38,9 +38,11 @@ from .core import (
     acquire_instance_lock,
     clean_folder_title,
     detect_lan_ip,
+    detect_webhook_provider,
     extract_viewer_ip,
     is_container_env,
     is_external_host,
+    is_fnos_relay_host,
     is_safe_user_error,
     is_trusted_proxy_ip,
     is_usable_lan_host,
@@ -476,6 +478,7 @@ class WebhookSettingsBody(Model):
 class WebhookTestBody(Model):
     webhook_url: str | None = Field(default=None, max_length=2048)
     webhook_secret: str | None = Field(default=None, max_length=512)
+    webhook_include_meta: bool | None = None
     use_saved_secret: bool = True
 
 
@@ -676,48 +679,187 @@ def create_app(
             return h_pw
         return _extract_bearer_token(request)
 
-    def _is_same_origin(request: Request, origin: str) -> bool:
-        sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        if sfs == "cross-site":
-            return False
-        parsed = urlsplit(origin)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            return False
-        o_host = parsed.hostname.lower()
-        o_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    _WEBVIEW_CONTAINER_SCHEMES = frozenset(
+        {"capacitor", "ionic", "app", "fnos", "file", "applewebdata"}
+    )
 
-        def _norm_netloc(raw_host: str, default_scheme: str) -> tuple[str, int]:
-            u = urlsplit(f"{default_scheme}://{raw_host.strip()}")
-            h = (u.hostname or "").lower()
-            p = u.port or (443 if default_scheme == "https" else 80)
-            return h, p
+    def _extract_csrf_token(request: Request) -> str:
+        hdr_tok = (request.headers.get("x-cue-csrf") or "").strip()
+        if hdr_tok:
+            return hdr_tok
+        return (request.query_params.get("_csrf") or "").strip()
 
-        strict_sfs_ok = not sfs or sfs in ("same-origin", "none")
+    def _has_valid_csrf_token(request: Request) -> bool:
+        tok = _extract_csrf_token(request)
+        return bool(tok) and store.verify_csrf_token(tok)
+
+    def _norm_netloc(raw_host: str, default_scheme: str) -> tuple[str, int]:
+        u = urlsplit(f"{default_scheme}://{raw_host.strip()}")
+        h = (u.hostname or "").lower().rstrip(".")
+        p = u.port or (443 if default_scheme == "https" else 80)
+        return h, p
+
+    def _inspect_origin_alignment(request: Request, origin: str) -> dict[str, object]:
+        raw_origin = (origin or "").strip()
+        if not raw_origin:
+            return {
+                "origin_kind": "none",
+                "host_matches_origin": False,
+                "forwarded_host_matches_origin": False,
+            }
+        if raw_origin.lower() == "null":
+            return {
+                "origin_kind": "null",
+                "host_matches_origin": False,
+                "forwarded_host_matches_origin": False,
+            }
+        try:
+            parsed = urlsplit(raw_origin)
+            o_port_val = parsed.port
+        except ValueError:
+            return {
+                "origin_kind": "invalid",
+                "host_matches_origin": False,
+                "forwarded_host_matches_origin": False,
+            }
+        scheme = (parsed.scheme or "").lower()
+        if scheme in _WEBVIEW_CONTAINER_SCHEMES:
+            return {
+                "origin_kind": "webview_scheme",
+                "host_matches_origin": False,
+                "forwarded_host_matches_origin": False,
+            }
+        o_host = (parsed.hostname or "").lower().rstrip(".")
+        if scheme not in ("http", "https") or not o_host:
+            return {
+                "origin_kind": "invalid",
+                "host_matches_origin": False,
+                "forwarded_host_matches_origin": False,
+            }
+        o_port = o_port_val or (443 if scheme == "https" else 80)
+        if not is_external_host(o_host):
+            origin_kind = "local"
+        elif is_fnos_relay_host(o_host):
+            origin_kind = "fnos_relay"
+        else:
+            origin_kind = "external"
+
+        host_matches = False
         req_host = (request.headers.get("host") or "").strip()
-        if req_host and strict_sfs_ok:
-            rh, rp = _norm_netloc(req_host, parsed.scheme)
-            if (o_host, o_port) == (rh, rp):
-                return True
+        if req_host:
+            try:
+                rh, rp = _norm_netloc(req_host, scheme)
+                host_matches = (o_host, o_port) == (rh, rp)
+            except ValueError:
+                host_matches = False
 
+        xfh_matches = False
         client_ip = (request.client.host if request.client else "") or ""
         if is_trusted_proxy_ip(client_ip):
             xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-            xfp = (request.headers.get("x-forwarded-proto") or parsed.scheme).split(",")[0].strip().lower()
-            if xfh and strict_sfs_ok:
-                fh, fp = _norm_netloc(xfh, xfp if xfp in ("http", "https") else parsed.scheme)
-                if o_host == fh and (o_port == fp or ":" not in xfh):
-                    return True
+            xfp = (request.headers.get("x-forwarded-proto") or scheme).split(",")[0].strip().lower()
+            if xfh:
+                try:
+                    fh, fp = _norm_netloc(xfh, xfp if xfp in ("http", "https") else scheme)
+                    xfh_matches = o_host == fh and (o_port == fp or ":" not in xfh)
+                except ValueError:
+                    xfh_matches = False
 
-        # fnOS iOS App / local NAS reverse-proxy gateway: local nginx rewrites Host to 127.0.0.1:8766
-        # without X-Forwarded-Host while WebView sends LAN IP Origin + custom header X-Cue-Request: 1
-        # (custom header cannot be sent cross-origin without CORS preflight approval, blocking CSRF).
+        return {
+            "origin_kind": origin_kind,
+            "host_matches_origin": host_matches,
+            "forwarded_host_matches_origin": xfh_matches,
+        }
+
+    def _is_same_origin(request: Request, origin: str) -> bool:
+        # 1) Instance-bound HMAC CSRF token from same-origin /api/cue/state (unreadable cross-origin via SOP).
+        #    Survives reverse proxies or embedded WebViews that rewrite Host, emit Origin: null / relay domains,
+        #    mark Sec-Fetch-Site: cross-site on container frames, or even strip custom X-* headers.
+        if _has_valid_csrf_token(request):
+            return True
+
+        sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
         has_cue_hdr = (request.headers.get("x-cue-request") or "").strip() == "1"
-        if has_cue_hdr and sfs in ("", "same-origin", "same-site", "none"):
-            if not is_external_request(request) and not is_external_host(o_host):
+        raw_origin = (origin or "").strip()
+        if not raw_origin:
+            if sfs == "cross-site" and not has_cue_hdr:
+                return False
+            return True
+
+        info = _inspect_origin_alignment(request, raw_origin)
+        strict_sfs_ok = not sfs or sfs in ("same-origin", "none")
+        if strict_sfs_ok and (info["host_matches_origin"] or info["forwarded_host_matches_origin"]):
+            return True
+
+        # 2) Non-CORS-safelisted X-Cue-Request: 1 header (blocked cross-origin by browser CORS preflight
+        #    because Cue never emits Access-Control-Allow-Origin / Access-Control-Allow-Headers).
+        if has_cue_hdr:
+            req_path = request.url.path
+            if (
+                req_path in ("/api/auth/login", "/api/auth/logout")
+                or _has_valid_remote_cookie(request)
+                or _has_valid_admin_token(request)
+            ):
                 return True
-            if _has_valid_remote_cookie(request) or _has_valid_admin_token(request):
+            if not is_external_request(request) and info["origin_kind"] in (
+                "local",
+                "null",
+                "webview_scheme",
+                "fnos_relay",
+            ):
                 return True
         return False
+
+    def _build_request_check(request: Request | None) -> dict[str, bool | str]:
+        """Zero-side-effect, strictly redacted boolean/enum request gateway diagnostics."""
+        if request is None:
+            return {}
+        client_ip = (request.client.host if request.client else "") or ""
+        raw_origin = (request.headers.get("origin") or "").strip()
+        raw_host = (request.headers.get("host") or "").strip()
+        sfs_raw = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        sfs_enum = (
+            "missing"
+            if not sfs_raw
+            else (
+                sfs_raw
+                if sfs_raw in ("same-origin", "same-site", "cross-site", "none")
+                else "other"
+            )
+        )
+        h_name, _ = parse_host_header(raw_host)
+        if not raw_host:
+            host_kind = "missing"
+        elif h_name in ("127.0.0.1", "::1", "localhost"):
+            host_kind = "loopback"
+        elif not is_external_host(raw_host):
+            host_kind = "lan"
+        elif is_fnos_relay_host(raw_host):
+            host_kind = "fnos_relay"
+        else:
+            host_kind = "external"
+
+        align = _inspect_origin_alignment(request, raw_origin)
+        has_cue_hdr = (request.headers.get("x-cue-request") or "").strip() == "1"
+        has_csrf = _has_valid_csrf_token(request)
+        return {
+            "is_external_request": is_external_request(request),
+            "client_is_trusted_proxy": is_trusted_proxy_ip(client_ip),
+            "host_kind": host_kind,
+            "has_origin": bool(raw_origin),
+            "origin_kind": str(align["origin_kind"]),
+            "host_matches_origin": bool(align["host_matches_origin"]),
+            "forwarded_host_matches_origin": bool(align["forwarded_host_matches_origin"]),
+            "sec_fetch_site": sfs_enum,
+            "has_cue_request_header": has_cue_hdr,
+            "has_valid_csrf_token": has_csrf,
+            "has_forwarded_for": bool((request.headers.get("x-forwarded-for") or "").strip()),
+            "has_forwarded_host": bool((request.headers.get("x-forwarded-host") or "").strip()),
+            "has_forwarded_proto": bool((request.headers.get("x-forwarded-proto") or "").strip()),
+            "has_real_ip": bool((request.headers.get("x-real-ip") or "").strip()),
+            "has_remote_session_cookie": _has_valid_remote_cookie(request),
+            "would_allow_mutation": _is_same_origin(request, raw_origin),
+        }
 
     class _CollapseSlashesMiddleware:
         def __init__(self, asgi_app):
@@ -751,9 +893,10 @@ def create_app(
         response: Response | None = None
         try:
             req_path = request.url.path
-            if req_path.startswith("/api/"):
-                origin = request.headers.get("origin")
-                if origin and not _is_same_origin(request, origin):
+            is_mutating = request.method not in ("GET", "HEAD", "OPTIONS")
+            if req_path.startswith("/api/") and is_mutating:
+                origin = request.headers.get("origin") or ""
+                if not _is_same_origin(request, origin):
                     response = JSONResponse({"detail": "不允许跨站请求"}, status_code=403)
                 elif request.method in ("POST", "PUT", "PATCH"):
                     size = 0
@@ -1336,6 +1479,7 @@ def create_app(
             return {
                 "version": __version__,
                 "demo_mode": True,
+                "csrf_token": store.sign_csrf_token(),
                 "shortcut_available": has_shortcut,
                 "lan_url": "",
                 "remote_password_enabled": False,
@@ -1374,6 +1518,7 @@ def create_app(
         return {
             "version": __version__,
             "demo_mode": False,
+            "csrf_token": store.sign_csrf_token(),
             "shortcut_available": has_shortcut,
             "lan_url": _compute_lan_url(request),
             "remote_password_enabled": store.has_remote_password(),
@@ -1465,12 +1610,18 @@ def create_app(
             secret = saved["webhook_secret"]
         else:
             secret = ""
-        res = engine.send_test_webhook(clean_url, secret)
+        inc_meta = (
+            bool(body.webhook_include_meta)
+            if (body is not None and body.webhook_include_meta is not None)
+            else bool(saved.get("webhook_include_meta", False))
+        )
+        res = engine.send_test_webhook(clean_url, secret, include_meta=inc_meta)
         if res.get("ok"):
             return res
         return JSONResponse(
             {
                 "ok": False,
+                "provider": res.get("provider"),
                 "status_code": res.get("status_code"),
                 "detail": res.get("message") or "Webhook 测试失败",
             },
@@ -1806,16 +1957,27 @@ def create_app(
             filename="Cue.shortcut",
         )
 
+    @app.get("/api/diagnostics/request-check")
+    def diagnostics_request_check(request: Request):
+        return {
+            "app": "Cue",
+            "version": __version__,
+            "request_check": _build_request_check(request),
+        }
+
     @app.get("/api/diagnostics")
-    def diagnostics():
+    def diagnostics(request: Request = None):
+        req_chk = _build_request_check(request)
         if is_demo:
             return {
                 "app": "Cue",
                 "version": __version__,
                 "demo_mode": True,
                 "mode": "magnet",
+                "request_check": req_chk,
                 "webhook": {
                     "enabled": False,
+                    "provider": "",
                     "url": "",
                     "has_secret": False,
                     "include_meta": False,
@@ -1828,13 +1990,16 @@ def create_app(
             }
         conns = store.connections()
         wh = store.webhook_settings(private=False)
+        wh_url = wh["webhook_url"]
         return {
             "app": "Cue",
             "version": __version__,
             "mode": store.get_setting("mode", ""),
+            "request_check": req_chk,
             "webhook": {
-                "enabled": bool(wh["webhook_url"]),
-                "url": redact_webhook_url(wh["webhook_url"]),
+                "enabled": bool(wh_url),
+                "provider": detect_webhook_provider(wh_url) if wh_url else "",
+                "url": redact_webhook_url(wh_url),
                 "has_secret": bool(wh["has_webhook_secret"]),
                 "include_meta": bool(wh["webhook_include_meta"]),
             },

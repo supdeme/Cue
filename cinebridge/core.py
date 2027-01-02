@@ -52,9 +52,16 @@ _LOCAL_HOST_SUFFIXES = (
     ".ts.net",
     ".localhost",
 )
+_FNOS_RELAY_DOMAINS = (
+    "fnos.net",
+    "5ddd.com",
+    "fnnas.com",
+    "trim.cn",
+)
 _SAFE_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
 REMOTE_PBKDF2_ITERATIONS = 200_000
 REMOTE_SESSION_TTL = 30 * 86400
+CSRF_TOKEN_TTL = 86400
 
 
 def is_trusted_proxy_ip(raw_ip: str) -> bool:
@@ -138,6 +145,13 @@ def parse_host_header(raw_host: str) -> tuple[str, int | None]:
     except ValueError:
         return "", None
     return host, port
+
+
+def is_fnos_relay_host(raw_host: str) -> bool:
+    host, _ = parse_host_header(raw_host)
+    if not host:
+        return False
+    return any(host == dom or host.endswith("." + dom) for dom in _FNOS_RELAY_DOMAINS)
 
 
 def is_external_host(raw_host: str) -> bool:
@@ -281,6 +295,29 @@ def validate_webhook_url(raw: str) -> str:
     return val
 
 
+def detect_webhook_provider(raw: str) -> str:
+    val = str(raw if raw is not None else "").strip()
+    if not val:
+        return ""
+    try:
+        u = urlsplit(val)
+    except ValueError:
+        return "generic"
+    host = (u.hostname or "").strip().lower().rstrip(".")
+    path = (u.path or "").lower()
+    if host == "qyapi.weixin.qq.com" or (host.endswith(".weixin.qq.com") and "/webhook/send" in path):
+        return "wecom"
+    if host in ("open.feishu.cn", "open.larksuite.com") or (
+        host.endswith((".feishu.cn", ".larksuite.com")) and "/open-apis/bot/" in path
+    ):
+        return "feishu"
+    if host in ("oapi.dingtalk.com", "api.dingtalk.com") or (
+        host.endswith(".dingtalk.com") and "/robot/" in path
+    ):
+        return "dingtalk"
+    return "generic"
+
+
 def redact_webhook_url(raw: str) -> str:
     val = str(raw if raw is not None else "").strip()
     if not val:
@@ -297,6 +334,7 @@ def redact_webhook_url(raw: str) -> str:
     host_fmt = f"[{host}]" if ":" in host else host
     netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
     safe_path = re.sub(r"/bot\d+:[A-Za-z0-9_-]+", "/bot***", u.path or "")
+    safe_path = re.sub(r"(/open-apis/bot/(?:v\d+/)?hook/)[^/]+", r"\1***", safe_path)
     safe_query = ""
     if u.query:
         pairs = parse_qsl(u.query, keep_blank_values=True)
@@ -544,6 +582,7 @@ class Store:
         )
         self._demo_lock = threading.Lock()
         self._demo_resources: OrderedDict[str, dict] = OrderedDict()
+        self._demo_csrf_secret = secrets.token_hex(32)
         perm_msg = (
             f"数据目录无写入权限（{self.directory}）。Docker 部署请使用具名卷（如 cue-data:/data），"
             f"或将宿主机挂载目录授权给容器运行用户 UID 10001（chown -R 10001:10001 目录 或 chmod 700）。"
@@ -783,6 +822,45 @@ class Store:
         exp = base_ts + int(ttl)
         sig = hmac.new(secret.encode("utf-8"), f"cue-remote:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
         return f"{exp}.{sig}"
+
+    def _csrf_secret(self) -> str:
+        if self.demo_mode:
+            return self._demo_csrf_secret
+        secret = self.get_setting("csrf_secret", "")
+        if not secret:
+            secret = secrets.token_hex(32)
+            with self.write_db() as db:
+                row = db.execute("SELECT value FROM settings WHERE key='csrf_secret'").fetchone()
+                if row and row[0]:
+                    secret = row[0]
+                else:
+                    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES ('csrf_secret', ?)", (secret,))
+        return secret
+
+    def sign_csrf_token(self, now: float | None = None) -> str:
+        secret = self._csrf_secret()
+        ts = int(time.time() if now is None else now)
+        sig = hmac.new(secret.encode("utf-8"), f"cue-csrf:{ts}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+        return f"{ts}.{sig}"
+
+    def verify_csrf_token(
+        self, token: str, now: float | None = None, ttl: int = CSRF_TOKEN_TTL
+    ) -> bool:
+        cand = (token or "").strip()
+        if not cand or "." not in cand or len(cand) > 128:
+            return False
+        ts_str, _, sig_str = cand.partition(".")
+        if not ts_str.isdigit() or len(sig_str) != 32:
+            return False
+        ts = int(ts_str)
+        cur_ts = int(time.time() if now is None else now)
+        if cur_ts - ts > int(ttl) or ts - cur_ts > 300:
+            return False
+        secret = self._csrf_secret()
+        expected = hmac.new(
+            secret.encode("utf-8"), f"cue-csrf:{ts}".encode("utf-8"), hashlib.sha256
+        ).hexdigest()[:32]
+        return hmac.compare_digest(sig_str, expected)
 
     def verify_remote_session(self, token: str, now: float | None = None) -> bool:
         if not token or "." not in token:

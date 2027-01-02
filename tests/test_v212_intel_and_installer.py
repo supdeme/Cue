@@ -25,16 +25,16 @@ def _eval_cryptography_marker(marker_expr: str, env: dict[str, str]) -> bool:
 
 
 def test_version_212_synchronized_across_package_manifests_and_docs():
-    assert cinebridge.__version__ == "2.1.2"
+    assert cinebridge.__version__ == "2.1.3"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "2.1.2"
+    assert pyproject["project"]["version"] == "2.1.3"
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    assert "Cue-Mac-v2.1.2.dmg" in readme
-    assert "Cue-Windows-x64-v2.1.2.zip" in readme
-    assert "Cue-fnOS-x86_64-v2.1.2.fpk" in readme
-    assert "v2.1.1" not in readme
+    assert "Cue-Mac-v2.1.3.dmg" in readme
+    assert "Cue-Windows-x64-v2.1.3.zip" in readme
+    assert "Cue-fnOS-x86_64-v2.1.3.fpk" in readme
+    assert "v2.1.2" not in readme
 
 
 def test_requirements_lock_splits_cryptography_for_intel_mac_and_other_platforms():
@@ -132,7 +132,7 @@ def test_install_scripts_encoding_syntax_and_broken_pip_uv_fallback(tmp_path):
     assert b"\r" not in sh_raw, "scripts/install.sh must strictly use LF line endings"
     sh_text = sh_raw.decode("utf-8")
 
-    assert 'TARGET_VERSION="2.1.2"' in sh_text
+    assert 'TARGET_VERSION="2.1.3"' in sh_text
     assert '"$py_bin" -m pip install' in sh_text
     assert "--progress-bar on" not in sh_text
     assert 'pip_fast_install "$VENV_DIR/bin/pip"' not in sh_text
@@ -145,7 +145,7 @@ def test_install_scripts_encoding_syntax_and_broken_pip_uv_fallback(tmp_path):
     assert all(b < 128 for b in ps1_raw), "install.ps1 must remain 100% pure ASCII"
     assert b"\r\n" in ps1_raw, "install.ps1 must use CRLF line endings"
     assert b"\n" not in ps1_raw.replace(b"\r\n", b""), "install.ps1 contains bare LF line endings"
-    assert '$TargetVersion = "2.1.2"\r\n' in ps1_raw.decode("ascii")
+    assert '$TargetVersion = "2.1.3"\r\n' in ps1_raw.decode("ascii")
 
     bash_bin = shutil.which("bash")
     if not bash_bin:

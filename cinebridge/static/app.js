@@ -269,6 +269,7 @@
 
   const state = {
     data: null,
+    csrfToken: "",
     view: "home", // "home" | "setup"
     deck: "featured", // "featured" | "mine"
     savedPosByDeck: {
@@ -1024,10 +1025,19 @@
     return msg;
   }
 
-  async function api(path, options = {}) {
+  async function api(path, options = {}, _retriedCsrf = false) {
+    const method = String(options.method || "GET").toUpperCase();
+    const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+    const headers = { Accept: "application/json", "X-Cue-Request": "1" };
+    let reqPath = path;
+    if (isMutating && state.csrfToken) {
+      headers["X-Cue-Csrf"] = state.csrfToken;
+      const sep = reqPath.includes("?") ? "&" : "?";
+      reqPath = `${reqPath}${sep}_csrf=${encodeURIComponent(state.csrfToken)}`;
+    }
     const init = {
-      method: options.method || "GET",
-      headers: { Accept: "application/json", "X-Cue-Request": "1" },
+      method,
+      headers,
     };
     if (options.signal) {
       init.signal = options.signal;
@@ -1036,7 +1046,7 @@
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(options.body);
     }
-    const res = await fetch(path, init);
+    const res = await fetch(reqPath, init);
     const text = await res.text();
     let payload = null;
     try {
@@ -1047,6 +1057,17 @@
     if (!res.ok) {
       if ((res.status === 401 || res.status === 403) && payload && payload.auth_required) {
         window.location.reload();
+      }
+      if (isMutating && res.status === 403 && !_retriedCsrf && !(payload && payload.demo_mode)) {
+        try {
+          const fresh = await api("/api/cue/state", {}, true);
+          if (fresh && fresh.csrf_token) {
+            state.csrfToken = String(fresh.csrf_token);
+            return await api(path, options, true);
+          }
+        } catch {
+          // 保持原始错误提示
+        }
       }
       const msg = (payload && payload.detail) || `请求失败（${res.status}）`;
       const err = new Error(msg);
@@ -3689,14 +3710,14 @@ volumes:
                 <h4>完成通知 Webhook（可选）</h4>
                 ${whUrl ? `<span class="badge blue">已启用</span>` : ""}
               </div>
-              <p class="help" style="margin:0 0 10px;">任务完成后向外部整理工具发送一次 HTTP POST 通知，留空关闭。</p>
+              <p class="help" style="margin:0 0 10px;">任务完成后自动发送一次 HTTP POST 通知，支持企业微信 / 飞书 / 钉钉群机器人（自动适配格式与加签）及通用 JSON，留空关闭。</p>
               <form id="webhook-settings-form" class="stack">
                 <input
                   id="webhook-url"
                   class="input"
                   type="url"
                   value="${esc(whUrl)}"
-                  placeholder="https://... 或局域网 http://192.168.x.x:3001/..."
+                  placeholder="企微 / 飞书 / 钉钉机器人 Webhook 或 https://... / http://192.168.x.x"
                   aria-label="Webhook 接收地址"
                 />
                 <input
@@ -3707,7 +3728,7 @@ volumes:
                   placeholder="${
                     whHasSecret
                       ? "已保存签名密钥（留空保持原值，输入新值可覆盖）"
-                      : "签名密钥（可选，留空不启用 HMAC-SHA256 签名）"
+                      : "签名/加签密钥（可选：飞书签名密钥、钉钉 SEC 密钥或通用 HMAC 密钥）"
                   }"
                   aria-label="Webhook 签名密钥"
                 />
@@ -3832,6 +3853,9 @@ volumes:
     const reqSeq = ++state.loadStateSeq;
     const data = await api("/api/cue/state");
     if (reqSeq !== state.loadStateSeq) return;
+    if (data && data.csrf_token) {
+      state.csrfToken = String(data.csrf_token);
+    }
     const fp = computeFingerprint(data);
     const changed = fp !== state.lastFingerprint;
     state.data = data;
@@ -4471,11 +4495,13 @@ volumes:
           statusEl.textContent = "正在连接接收端…";
         }
         try {
+          const incMeta = Boolean($("#webhook-include-meta")?.checked);
           const res = await api("/api/webhook/test", {
             method: "POST",
             body: {
               webhook_url: urlVal,
               webhook_secret: secretVal,
+              webhook_include_meta: incMeta,
               use_saved_secret: true,
             },
           });
